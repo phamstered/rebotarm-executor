@@ -20,6 +20,10 @@ with tempfile.TemporaryDirectory() as d:
     run(['cc','-std=c11','-Wall','-Wextra','-Werror','-Iscripts/host_stubs','-IUser','-DMOTOR_POSVEL_URDF_PROFILE=1',
          'scripts/test_motor_bridge_v2.c','User/motor_control_v2.c','User/damiao_protocol.c','-lm','-o',exe])
     print(run([exe]))
+    exe=str(d/'mode-tolerance')
+    run(['cc','-std=c11','-Wall','-Wextra','-Werror','-IUser','-DMOTOR_POSVEL_URDF_PROFILE=1',
+         'scripts/test_motor_mode_tolerance.c','User/motor_control_v2.c','-lm','-o',exe])
+    print(run([exe]))
     source=d/'source';source.mkdir()
     (source/'CMakeLists.txt').write_text('cmake_minimum_required(VERSION 3.22)\nproject(test NONE)\n'+
         f'include("{ROOT}/cmake/posvel-profile.cmake")\n')

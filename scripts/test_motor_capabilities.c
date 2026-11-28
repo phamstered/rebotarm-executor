@@ -3,6 +3,31 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+static void test_feedback_window(MotorControlV2 *s)
+{
+    const float tolerance = MOTOR_POSVEL_URDF_PROFILE ? 0.1f : 0.0f;
+    for (unsigned i = 0; i < MV2_JOINTS; ++i)
+    {
+        float minimum = s->position_min[i], maximum = s->position_max[i];
+        float low = minimum - tolerance, high = maximum + tolerance;
+        assert(motor_v2_feedback_position_valid(s, i, low));
+        assert(motor_v2_feedback_position_valid(s, i, high));
+        assert(!motor_v2_feedback_position_valid(s, i, nextafterf(low, -INFINITY)));
+        assert(!motor_v2_feedback_position_valid(s, i, nextafterf(high, INFINITY)));
+        assert(!motor_v2_feedback_position_valid(s, i, NAN));
+        assert(!motor_v2_feedback_position_valid(s, i, INFINITY));
+        assert(!motor_v2_feedback_position_valid(s, i, -INFINITY));
+        s->position_min[i] = maximum + 1;
+        assert(!motor_v2_feedback_position_valid(s, i, maximum));
+        s->position_min[i] = NAN;
+        assert(!motor_v2_feedback_position_valid(s, i, maximum));
+        s->position_min[i] = minimum;
+        s->position_max[i] = INFINITY;
+        assert(!motor_v2_feedback_position_valid(s, i, minimum));
+        s->position_max[i] = maximum;
+    }
+    assert(!motor_v2_feedback_position_valid(s, MV2_JOINTS, 0));
+}
 int main(void)
 {
     MotorControlV2 s; motor_v2_init(&s, 42);
@@ -24,7 +49,10 @@ int main(void)
         s.velocity_limit_max[i]=cap->velocity_limit_max; s.control_modes[i]=2;
         c.position[i]=(cap->position_min+cap->position_max)/2; c.velocity_limit[i]=0.1f;
     }
+    test_feedback_window(&s);
 #if MOTOR_POSVEL_URDF_PROFILE
+    assert(motor_v2_feedback_position_valid(&s, 2, 0.001335f));
+    assert(motor_v2_feedback_position_valid(&s, 6, 0.505264f));
     assert(s.pos_vel_supported_mask==127);
     assert(motor_v2_command(&s,&c,0,true,1,10)==MV2_OK);
     for(unsigned i=0;i<7;i++) {

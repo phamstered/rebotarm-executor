@@ -431,7 +431,8 @@ never recreates an expired lease.
    configuration additionally requires fresh DISABLED feedback and selected-axis
    absolute speed at most 0.02 rad/s throughout the transaction. For each selected
    axis it first reads precise position RID `0x50`, requiring a finite value
-   inside that axis's qualified range. This is the rotor-derived output position
+   inside that axis's measured-position window (see the seven-axis tolerance below).
+   This is the rotor-derived output position
    in radians, not the separate output-encoder RID `0x51`. It then writes
    register 10, waits for the matching write reply,
    settles for 20 ms, reads back, and checks the actual value. Matching requires
@@ -467,7 +468,7 @@ V2 supplies `boot_id`, `control_epoch`, `source_id`, `lease_id`, a shared monoto
 must be finite; selected speed limits must be positive and within the qualified
 axis capability. TRACK targets must be inside its qualified position range.
 HOLD position entries must be zero: these are placeholders, not movement targets;
-its fresh measured position must be within the qualified range before admission
+its fresh measured position must be within the measured-position window below before admission
 and again before latching the hold. There
 are no MIT gains or effort fields. RETURN is rejected in V2.
 
@@ -477,7 +478,7 @@ Unselected axes remain disabled. POS_VEL targets are emitted with the existing
 mode. After the first admitted V2 frame for a lease, firmware independently
 reads RID `0x50` again while every drive is physically DISABLED and the selected
 axes remain stationary (absolute speed at most 0.02 rad/s). The read is bound to
-the current lease/epoch, must be finite and within the qualified range, and
+the current lease/epoch, must be finite and within the measured-position window below, and
 must remain no older than 100 ms when enabling. A timeout, invalid reply,
 cancellation or changed lease stops the transaction without a delayed enable.
 The precise measured position is preloaded before a single FC enable frame;
@@ -580,17 +581,30 @@ reviewing and rebuilding this configuration.
 
 Joint7 URDF is prismatic, **0 .. 0.0715 metres**, not radians.
 `finger_m = raw_rad * -0.008612826752 + 0.004282757541`; firmware endpoints are
-rounded inward at float precision. The upper endpoint must not be enlarged to
-admit an out-of-range current reading. For example `0.511749 rad` is rejected;
-check the physical zero/calibration before mode switching. No automatic motion
-or re-zero is performed to get into range. URDF limits alone do not prove the
-installed mechanism is safe across the full stroke.
+rounded inward at float precision. TRACK targets must stay inside these nominal
+bounds: for example a joint7 target of `0.511749 rad` is still rejected.
+
+The seven-axis profile allows **0.1 rad inclusive beyond each nominal endpoint
+for measured positions only**. The same window is used for mode-entry RID `0x50`,
+precise enable seeding, HOLD admission/latching and runtime feedback checks.
+Joint7 tolerance is in raw motor radians (0.1 rad is approximately 0.8613 mm of
+single-finger travel), not metres. For example measured joint3 `0.001335 rad`
+and joint7 `0.505264 rad` pass this window. A finite reading outside
+`[position_min - 0.1f, position_max + 0.1f]` is rejected; mode entry reports
+LIMITS (10), and active control latches COMMAND_LIMIT and requests DISABLE.
+Nonfinite readings and invalid bounds remain rejected. Default and joint7 bench
+profiles retain strict measured bounds with no added tolerance.
+
+The precise seed and HOLD position retain the actual measurement, including
+when it is slightly outside nominal bounds; they are never clamped to an endpoint
+(which would cause movement on enable). Explicit TRACK targets retain the nominal
+bounds and speed caps advertised in capabilities. No automatic motion or re-zero
+is performed to get into range. URDF limits alone do not prove the installed
+mechanism is safe across the full stroke.
 
 Existing identity, ownership, lease, explicit DISABLE, fresh feedback, mode
-readback, target bounds, positive finite speed, fault and watchdog gates remain.
-Additionally, this profile checks selected axes' measured position on every
-active V2 control step, latching COMMAND_LIMIT and requesting all-axis DISABLE
-on a nonfinite or out-of-range position. No overshoot allowance is added.
+readback, positive finite speed, fault and watchdog gates remain. The profile
+checks selected axes' measured position on every active V2 control step.
 Unselected/disabled axes are not commanded to move into their limits. Position
 bounds and command speed caps are not independent force or torque protection.
 Previously observed joint7 overshoot remains a hardware validation limitation;

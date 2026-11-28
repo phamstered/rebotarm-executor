@@ -55,6 +55,8 @@ typedef struct {
 } MotorControlV2;
 typedef bool (*MotorRegisterSend)(uint8_t axis, uint8_t rid, bool write, uint32_t value, void *context);
 void motor_v2_init(MotorControlV2 *s, uint64_t boot_id);
+/* Inclusive measured-position window; TRACK command bounds remain nominal. */
+bool motor_v2_feedback_position_valid(const MotorControlV2 *s, uint8_t axis, float position);
 bool motor_v2_mit_allowed(const MotorControlV2 *s);
 MotorControlResponse motor_v2_request(MotorControlV2 *s, const MotorControlRequest *r,
     bool disabled_proven, uint16_t fault, uint32_t last_sequence, uint32_t now);
