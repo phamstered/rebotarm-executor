@@ -761,9 +761,7 @@ bool motor_bridge_accept_command_v2(const MotorCommandV2 *command, uint32_t now_
             if (!(state.feedback_valid_mask & (1U << i)) ||
                 (uint32_t)(now_ms - state.received_feedback_ms[i]) > FEEDBACK_TIMEOUT_MS)
                 error = MV2_FAULT;
-            else if (!isfinite(state.snapshot.position[i]) ||
-                state.snapshot.position[i] < state.control.position_min[i] ||
-                state.snapshot.position[i] > state.control.position_max[i]) error = MV2_LIMITS;
+            else if (!motor_v2_feedback_position_valid(&state.control, i, state.snapshot.position[i])) error = MV2_LIMITS;
         }
     }
     if (!error) error = motor_v2_command(&state.control, command, fault, state.have_command,
@@ -876,10 +874,7 @@ static void precise_seed_reply(uint8_t axis, uint8_t rid, bool write,
         (void)precise_seed_fail(MOTOR_FAULT_FEEDBACK_TIMEOUT); return;
     }
     float position; memcpy(&position, &value, sizeof(position));
-    if (!isfinite(position) || !isfinite(state.control.position_min[axis]) ||
-        !isfinite(state.control.position_max[axis]) ||
-        state.control.position_min[axis] > state.control.position_max[axis] ||
-        position < state.control.position_min[axis] || position > state.control.position_max[axis]) {
+    if (!motor_v2_feedback_position_valid(&state.control, axis, position)) {
         (void)precise_seed_fail(MOTOR_FAULT_COMMAND_LIMIT); return;
     }
     state.seed_position[axis] = position;
@@ -1111,9 +1106,7 @@ static void control_step_locked(uint32_t now_ms)
          * Disabled/unselected axes do not prevent control of a different axis. */
         for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i) {
             if ((state.command_v2.active_joint_mask & (1U << i)) &&
-                (!isfinite(state.snapshot.position[i]) ||
-                 state.snapshot.position[i] < state.control.position_min[i] ||
-                 state.snapshot.position[i] > state.control.position_max[i])) {
+                !motor_v2_feedback_position_valid(&state.control, i, state.snapshot.position[i])) {
                 state.snapshot.fault_code = MOTOR_FAULT_COMMAND_LIMIT;
                 set_mode(MOTOR_MODE_DISABLE);
                 (void)send_disable();
@@ -1133,9 +1126,7 @@ static void control_step_locked(uint32_t now_ms)
         if (!state.hold_latched) {
             for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
                 if (state.using_v2 && (state.command_v2.active_joint_mask & (1U << i)) &&
-                    (!isfinite(state.snapshot.position[i]) ||
-                     state.snapshot.position[i] < state.control.position_min[i] ||
-                     state.snapshot.position[i] > state.control.position_max[i])) {
+                    !motor_v2_feedback_position_valid(&state.control, i, state.snapshot.position[i])) {
                     state.snapshot.fault_code = MOTOR_FAULT_COMMAND_LIMIT;
                     set_mode(MOTOR_MODE_DISABLE); send_disable(); return;
                 }

@@ -1,4 +1,5 @@
 #include "motor_control_v2.h"
+#include "motor_capabilities.h"
 #include <math.h>
 #include <string.h>
 
@@ -26,6 +27,18 @@ void motor_v2_init(MotorControlV2 *s, uint64_t boot_id)
     memset(s, 0, sizeof(*s));
     s->boot_id = boot_id;
     s->control_epoch = 1U;
+}
+/* Measured feedback may include endpoint error; commanded TRACK targets do not. */
+bool motor_v2_feedback_position_valid(const MotorControlV2 *s, uint8_t axis, float position)
+{
+    if (axis >= MV2_JOINTS || !isfinite(position)) return false;
+    float minimum = s->position_min[axis], maximum = s->position_max[axis];
+    if (!isfinite(minimum) || !isfinite(maximum) || minimum > maximum) return false;
+#if MOTOR_POSVEL_URDF_PROFILE
+    minimum -= 0.1f;
+    maximum += 0.1f;
+#endif
+    return position >= minimum && position <= maximum;
 }
 bool motor_v2_mit_allowed(const MotorControlV2 *s)
 {
@@ -202,9 +215,7 @@ void motor_v2_register_reply(MotorControlV2 *s, uint8_t axis, uint8_t rid, bool 
         if (write || rid != MV2_REG_PRECISE_POSITION) return;
         float position; memcpy(&position, &value, sizeof(position));
         if (!isfinite(position)) { finish(s, MV2_FAILURE, MV2_NONFINITE); return; }
-        if (!isfinite(s->position_min[axis]) || !isfinite(s->position_max[axis]) ||
-            s->position_min[axis] > s->position_max[axis] ||
-            position < s->position_min[axis] || position > s->position_max[axis]) {
+        if (!motor_v2_feedback_position_valid(s, axis, position)) {
             finish(s, MV2_FAILURE, MV2_LIMITS); return;
         }
         s->phase = WRITE_SEND; s->phase_at = now;

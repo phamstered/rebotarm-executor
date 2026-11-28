@@ -177,9 +177,54 @@ static void test_precise_hold_and_watchdog(void)
     tx_count=0;motor_bridge_control_step(201);no_enable();
     assert(state.snapshot.mode==MOTOR_MODE_DISABLE);
 }
+#if MOTOR_POSVEL_URDF_PROFILE
+static void test_feedback_tolerance(void)
+{
+    /* The same endpoint window must survive HOLD admission, precise seed and
+     * active feedback checks without clamping the hold target on enable. */
+    for (unsigned side = 0; side < 2; ++side)
+    {
+        float endpoint = side ? 2.1f : -2.1f;
+        MotorCommandV2 c = begin_seed(true);
+        state.snapshot.position[0] = endpoint;
+        c.sequence++;
+        assert(motor_bridge_accept_command_v2(&c, 102));
+        precise_reply(0, endpoint, 102);
+        motor_bridge_control_step(102);
+        assert(state.seed_complete && state.hold_latched);
+        assert(state.hold_position[0] == endpoint && last_target() == endpoint);
+        assert(state.snapshot.fault_code == 0);
+        float outside = nextafterf(endpoint, side ? INFINITY : -INFINITY);
+        state.snapshot.position[0] = outside;
+        c.sequence++;
+        assert(!motor_bridge_accept_command_v2(&c, 103));
+        assert(state.control.reject_code == MV2_LIMITS);
+
+        /* A runtime excursion is independently stopped even without a command. */
+        (void)begin_seed(false);
+        precise_reply(0, 0.125f, 102);
+        motor_bridge_control_step(102);
+        state.snapshot.position[0] = outside;
+        tx_count = 0;
+        motor_bridge_control_step(103);
+        assert(state.snapshot.mode == MOTOR_MODE_DISABLE);
+        assert(state.snapshot.fault_code == MOTOR_FAULT_COMMAND_LIMIT);
+        no_enable();
+
+        /* Precise register failure must stop before FC, even if telemetry is valid. */
+        (void)begin_seed(true);
+        precise_reply(0, outside, 102);
+        motor_bridge_control_step(102);
+        assert(state.snapshot.mode == MOTOR_MODE_DISABLE);
+        assert(state.snapshot.fault_code == MOTOR_FAULT_COMMAND_LIMIT);
+        no_enable();
+    }
+}
+#endif
 int main(void)
 {
 #if MOTOR_POSVEL_URDF_PROFILE
+    test_feedback_tolerance();
     for (unsigned axis=0;axis<7;axis++) {
         fixture(); state.using_v2=true; state.have_command=true;
         state.snapshot.mode=MOTOR_MODE_TRACK;
