@@ -2,6 +2,7 @@
 #define MOTOR_CONTROL_V2_H
 #include <stdbool.h>
 #include <stdint.h>
+#define MV2_RECOVER 5U
 #define MV2_JOINTS 7U
 #define MV2_ALL 0x7fU
 #define MV2_REG_MODE 0x0aU
@@ -63,6 +64,7 @@ MotorControlResponse motor_v2_request(MotorControlV2 *s, const MotorControlReque
 uint16_t motor_v2_command(MotorControlV2 *s, const MotorCommandV2 *c,
     uint16_t fault, bool have_sequence, uint32_t last_sequence, uint32_t now);
 void motor_v2_disable(MotorControlV2 *s);
+void motor_v2_recovery_finish(MotorControlV2 *s, uint16_t error);
 void motor_v2_fault(MotorControlV2 *s);
 void motor_v2_watchdog(MotorControlV2 *s, uint32_t now);
 void motor_v2_step(MotorControlV2 *s, bool disabled_proven, uint32_t now,

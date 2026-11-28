@@ -69,20 +69,33 @@ MotorControlResponse motor_v2_request(MotorControlV2 *s, const MotorControlReque
         response.error_code = MV2_SEQUENCE; return response;
     }
     uint32_t mask = r->active_joint_mask;
-    if (!r->operation_id || !r->source_id || r->action < 1 || r->action > 4 ||
+    if (!r->operation_id || !r->source_id || r->action < 1 || r->action > MV2_RECOVER ||
         mask == 0 || (mask & ~MV2_ALL)) response.error_code = MV2_INVALID;
     else if (!s->boot_id || r->boot_id != s->boot_id ||
         r->expected_control_epoch != s->control_epoch) response.error_code = MV2_IDENTITY;
     else if (s->owner_source_id && s->owner_source_id != r->source_id &&
-        !(r->action == 1U && disabled_proven && !s->lease_id && !s->switching &&
+        !((r->action == 1U || r->action == MV2_RECOVER) && disabled_proven && !s->lease_id && !s->switching &&
           last_sequence == r->disable_sequence)) response.error_code = MV2_BUSY;
     else if (r->action == 4U) {
         motor_v2_disable(s);
         response.accepted = true;
-    } else if (s->switching || (r->action == 1U && s->lease_id)) response.error_code = MV2_BUSY;
+    } else if (s->switching || ((r->action == 1U || r->action == MV2_RECOVER) && s->lease_id)) response.error_code = MV2_BUSY;
     else if (!disabled_proven || last_sequence != r->disable_sequence) response.error_code = MV2_NOT_DISABLED;
-    else if (fault && r->action != 3U) response.error_code = MV2_FAULT;
-    else if (r->action == 1U) {
+    else if (fault && r->action != 3U && !(r->action == MV2_RECOVER && fault == 7U)) response.error_code = MV2_FAULT;
+    else if (r->action == MV2_RECOVER) {
+        if (fault != 7U || r->control_mode != 0U || r->lease_id) response.error_code = MV2_FAULT;
+        else {
+            s->owner_source_id = r->source_id;
+            s->selected_joint_mask = mask;
+            s->config_mask = mask;
+            s->switching = true;
+            s->operation_id = r->operation_id;
+            s->operation_state = MV2_PENDING;
+            s->error_code = MV2_OK;
+            s->phase_at = now;
+            response.accepted = true;
+        }
+    } else if (r->action == 1U) {
         if (r->control_mode != 1U && r->control_mode != 2U) response.error_code = MV2_MODE;
         else if (r->control_mode == 2U && (mask & s->pos_vel_supported_mask) != mask) response.error_code = MV2_UNSUPPORTED;
         else {
@@ -130,7 +143,7 @@ MotorControlResponse motor_v2_request(MotorControlV2 *s, const MotorControlReque
     response.control_epoch = s->control_epoch;
     response.lease_id = s->lease_id;
     if (response.accepted) {
-        if (r->action != 1U) {
+        if (r->action != 1U && r->action != MV2_RECOVER) {
             s->operation_id = r->operation_id;
             s->operation_state = r->action == 4U ? MV2_CANCELLED : MV2_SUCCESS;
             s->error_code = MV2_OK;
@@ -173,6 +186,14 @@ void motor_v2_disable(MotorControlV2 *s)
     /* Preserve the last operation tombstone: replay cannot issue another grant. */
     if (s->switching) finish(s, MV2_CANCELLED, MV2_OK);
 }
+void motor_v2_recovery_finish(MotorControlV2 *s, uint16_t error)
+{
+    finish(s, error ? MV2_FAILURE : MV2_SUCCESS, error);
+    /* Require explicit reconfiguration; old owners/leases never resume. */
+    s->owner_source_id = 0;
+    s->selected_joint_mask = 0;
+    s->reject_code = MV2_OK;
+}
 void motor_v2_fault(MotorControlV2 *s) { motor_v2_disable(s); }
 void motor_v2_watchdog(MotorControlV2 *s, uint32_t now)
 {
@@ -183,7 +204,7 @@ void motor_v2_watchdog(MotorControlV2 *s, uint32_t now)
 void motor_v2_step(MotorControlV2 *s, bool disabled_proven, uint32_t now,
     MotorRegisterSend send, void *context)
 {
-    if (!s->switching) return;
+    if (!s->switching || s->last_request.action == MV2_RECOVER) return;
     if (!disabled_proven) { finish(s, MV2_FAILURE, MV2_NOT_DISABLED); return; }
     if ((s->phase == POSITION_WAIT || s->phase == WRITE_WAIT || s->phase == READ_WAIT ||
          (s->target_mode == 2U && s->phase == WRITE_SEND)) &&
@@ -205,7 +226,7 @@ void motor_v2_step(MotorControlV2 *s, bool disabled_proven, uint32_t now,
 void motor_v2_register_reply(MotorControlV2 *s, uint8_t axis, uint8_t rid, bool write,
     uint32_t value, uint32_t received_ms, uint32_t now)
 {
-    if (!s->switching || axis != s->axis ||
+    if (!s->switching || s->last_request.action == MV2_RECOVER || axis != s->axis ||
         (int32_t)(received_ms - s->phase_at) < 0 ||
         (uint32_t)(now - received_ms) > MV2_REGISTER_TIMEOUT_MS) return;
     if ((uint32_t)(now - s->phase_at) > MV2_REGISTER_TIMEOUT_MS) {
