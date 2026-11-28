@@ -38,7 +38,7 @@ while (($#)); do
             shift ;;
         --help|-h)
             echo "Usage: $0 [--openocd] [--serial SERIAL] [--build-only]"
-            echo "Seven-axis: --posvel-seven --serial SERIAL (URDF bounds, 0.1 rad/s; no automatic enable)"
+            echo "Seven-axis: --posvel-seven --serial SERIAL (URDF bounds, 1.0 rad/s; no automatic enable)"
             echo "Bench: --bench-joint7 --position-min RAD --position-max RAD --velocity-max RAD_S"
             echo "Supervised bench only: --disable-overspeed-stop (speed logging remains; other guards remain)"
             echo "Supervised bench only: --disable-effort-stop (reported effort logging remains)"

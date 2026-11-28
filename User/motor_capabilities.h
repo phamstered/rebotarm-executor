@@ -17,14 +17,14 @@ typedef struct {
 } MotorConfiguredCapability;
 static const MotorConfiguredCapability motor_configured_capabilities[7] = {
 #if MOTOR_POSVEL_URDF_PROFILE
-    {true, -2.8f, 2.8f, 0.1f},   /* joint1 DM4340P */
-    {true, -3.14f, 0.0f, 0.1f},  /* joint2 DM4340P */
-    {true, -3.14f, 0.0f, 0.1f},  /* joint3 DM4340P */
-    {true, -1.87f, 1.57f, 0.1f}, /* joint4 DM4310 */
-    {true, -1.57f, 1.57f, 0.1f}, /* joint5 DM4310 */
-    {true, -3.14f, 3.14f, 0.1f}, /* joint6 DM4310 */
+    {true, -2.8f, 2.8f, 1.0f},   /* joint1 DM4340P */
+    {true, -3.14f, 0.0f, 1.0f},  /* joint2 DM4340P */
+    {true, -3.14f, 0.0f, 1.0f},  /* joint3 DM4340P */
+    {true, -1.87f, 1.57f, 1.0f}, /* joint4 DM4310 */
+    {true, -1.57f, 1.57f, 1.0f}, /* joint5 DM4310 */
+    {true, -3.14f, 3.14f, 1.0f}, /* joint6 DM4310 */
     /* Rounded inward at float precision, finger travel 0..0.0715 m. */
-    {true, -7.8043180f, 0.4972534f, 0.1f}
+    {true, -7.8043180f, 0.4972534f, 1.0f}
 #else
     {false, 0, 0, 0}, {false, 0, 0, 0}, {false, 0, 0, 0},
     {false, 0, 0, 0}, {false, 0, 0, 0}, {false, 0, 0, 0},

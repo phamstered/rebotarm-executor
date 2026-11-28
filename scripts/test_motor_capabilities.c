@@ -40,14 +40,14 @@ int main(void)
         const MotorConfiguredCapability *cap=&motor_configured_capabilities[i];
 #if MOTOR_POSVEL_URDF_PROFILE
         assert(cap->pos_vel_enabled && cap->position_min < cap->position_max);
-        assert(cap->velocity_limit_max == 0.1f);
+        assert(cap->velocity_limit_max == 1.0f);
 #else
         assert(!cap->pos_vel_enabled && cap->position_min==0 && cap->position_max==0);
 #endif
         if(cap->pos_vel_enabled) s.pos_vel_supported_mask |= 1U<<i;
         s.position_min[i]=cap->position_min; s.position_max[i]=cap->position_max;
         s.velocity_limit_max[i]=cap->velocity_limit_max; s.control_modes[i]=2;
-        c.position[i]=(cap->position_min+cap->position_max)/2; c.velocity_limit[i]=0.1f;
+        c.position[i]=(cap->position_min+cap->position_max)/2; c.velocity_limit[i]=cap->velocity_limit_max;
     }
     test_feedback_window(&s);
 #if MOTOR_POSVEL_URDF_PROFILE
@@ -61,8 +61,17 @@ int main(void)
         assert(motor_v2_command(&s,&bad,0,true,1,10)==MV2_LIMITS);
         bad.position[i]=nextafterf(s.position_max[i],INFINITY);
         assert(motor_v2_command(&s,&bad,0,true,1,10)==MV2_LIMITS);
-        bad=c; bad.velocity_limit[i]=nextafterf(.1f,INFINITY);
+        bad=c; bad.velocity_limit[i]=nextafterf(1.0f,INFINITY);
         assert(motor_v2_command(&s,&bad,0,true,1,10)==MV2_LIMITS);
+        bad=c; bad.velocity_limit[i]=0.0f;
+        assert(motor_v2_command(&s,&bad,0,true,1,10)==MV2_LIMITS);
+        bad.velocity_limit[i]=-0.1f;
+        assert(motor_v2_command(&s,&bad,0,true,1,10)==MV2_LIMITS);
+        const float nonfinite[] = {NAN, INFINITY, -INFINITY};
+        for (unsigned n=0; n<3; ++n) {
+            bad=c; bad.velocity_limit[i]=nonfinite[n];
+            assert(motor_v2_command(&s,&bad,0,true,1,10)==MV2_NONFINITE);
+        }
         bad=c; bad.position[i]=NAN;
         assert(motor_v2_command(&s,&bad,0,true,1,10)==MV2_NONFINITE);
     }
