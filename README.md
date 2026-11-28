@@ -114,7 +114,7 @@ npm run docs:dev
 ### Explicit seven-axis POS_VEL configuration
 
 Use `./scripts/flash.sh --posvel-seven --build-only` to prepare the opt-in
-seven-axis URDF profile (0.1 rad/s command caps). It does not automatically
+seven-axis URDF profile (1.0 rad/s command caps). It does not automatically
 switch modes or enable outputs. Default builds remain closed. See
 [the interface contract](docs/ros2-interface.md#explicit-seven-axis-urdf-pos_vel-deployment-profile)
 for exact units, gripper calibration, limits and physical validation boundaries.

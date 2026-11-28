@@ -571,13 +571,19 @@ reviewing and rebuilding this configuration.
 
 | Axis | Model family | Raw motor position (rad) | Command speed cap (rad/s) |
 | --- | --- | --- | --- |
-| joint1 | DM4340P | -2.8 .. 2.8 | 0.1 |
-| joint2 | DM4340P | -3.14 .. 0 | 0.1 |
-| joint3 | DM4340P | -3.14 .. 0 | 0.1 |
-| joint4 | DM4310 | -1.87 .. 1.57 | 0.1 |
-| joint5 | DM4310 | -1.57 .. 1.57 | 0.1 |
-| joint6 | DM4310 | -3.14 .. 3.14 | 0.1 |
-| joint7 / left finger | DM4310 | -7.8043180 .. 0.4972534 | 0.1 |
+| joint1 | DM4340P | -2.8 .. 2.8 | 1.0 |
+| joint2 | DM4340P | -3.14 .. 0 | 1.0 |
+| joint3 | DM4340P | -3.14 .. 0 | 1.0 |
+| joint4 | DM4310 | -1.87 .. 1.57 | 1.0 |
+| joint5 | DM4310 | -1.57 .. 1.57 | 1.0 |
+| joint6 | DM4310 | -3.14 .. 3.14 | 1.0 |
+| joint7 / left finger | DM4310 | -7.8043180 .. 0.4972534 | 1.0 |
+
+The configured command ceiling is **1.0 rad/s inclusive** on all seven axes.
+Bridge and desktop admission use the firmware-advertised cap; this does not
+change an existing form draft or automatically command maximum speed. Values
+above 1.0, nonpositive or nonfinite remain rejected. The separate joint7 bench
+profile retains its own 0.1 rad/s maximum and feedback stop settings.
 
 Joint7 URDF is prismatic, **0 .. 0.0715 metres**, not radians.
 `finger_m = raw_rad * -0.008612826752 + 0.004282757541`; firmware endpoints are
