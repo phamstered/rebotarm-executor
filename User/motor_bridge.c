@@ -75,6 +75,8 @@ typedef struct {
     MotorCommandV2 command_v2;
     MotorControlV2 control;
     bool using_v2;
+    uint32_t recovery_sent_mask, recovery_tx_at, recovery_stable_at;
+    bool recovery_tx_drained, recovery_stable;
     /* One asynchronous precise-position transaction per granted V2 lease. */
     uint32_t seed_lease, seed_epoch, seed_mask, seed_read_at;
     uint32_t seed_received_ms[MOTOR_BRIDGE_JOINT_COUNT];
@@ -93,6 +95,7 @@ typedef struct {
     bool motor_enabled[MOTOR_BRIDGE_JOINT_COUNT];
     bool enable_pending[MOTOR_BRIDGE_JOINT_COUNT];
     bool communication_loss_latched;
+    bool drive_fault_latched;
     uint32_t enable_started_ms[MOTOR_BRIDGE_JOINT_COUNT];
     uint32_t last_enable_ms[MOTOR_BRIDGE_JOINT_COUNT];
     uint32_t last_feedback_request_ms[MOTOR_BRIDGE_JOINT_COUNT];
@@ -252,6 +255,32 @@ static bool disabled_proven(uint32_t now)
             state.drive_status[i] != DAMIAO_STATUS_DISABLED ||
             (int32_t)(state.received_feedback_ms[i] - state.disable_ms) <= 0 ||
             (uint32_t)(now - state.received_feedback_ms[i]) > FEEDBACK_TIMEOUT_MS) return false;
+    }
+    return true;
+}
+
+/* Faulted drives cannot report DISABLED until cleared. This separate admission
+ * proof requires an actual completed STOP, post-stop fresh feedback and no motion.
+ * It never substitutes for disabled_proven() on any actuation path. */
+static uint16_t drive_fault_code(void)
+{
+    if (state.snapshot.fault_code) return state.snapshot.fault_code;
+    return state.drive_fault_latched ? MOTOR_FAULT_DRIVE : MOTOR_FAULT_NONE;
+}
+
+static bool recovery_ready(uint32_t mask, uint32_t now)
+{
+    if (!state.have_disable || state.disable_pending || state.disable_tx_wait ||
+        state.snapshot.mode != MOTOR_MODE_DISABLE || state.control.lease_id) return false;
+    for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i) {
+        uint8_t status = state.drive_status[i];
+        if (!(state.feedback_valid_mask & (1U << i)) ||
+            (int32_t)(state.received_feedback_ms[i] - state.disable_ms) <= 0 ||
+            now - state.received_feedback_ms[i] > FEEDBACK_TIMEOUT_MS ||
+            !isfinite(state.snapshot.velocity[i]) || fabsf(state.snapshot.velocity[i]) > 0.05f ||
+            (status != DAMIAO_STATUS_DISABLED &&
+             (!(mask & (1U << i)) || status < DAMIAO_STATUS_OVER_VOLTAGE || status > DAMIAO_STATUS_OVERLOAD)) ||
+            (state.control.control_modes[i] != 1U && state.control.control_modes[i] != 2U)) return false;
     }
     return true;
 }
@@ -538,7 +567,7 @@ static void finish_zero_request(uint32_t success_mask, uint32_t failure_mask,
     state.zero_pending_operation = MOTOR_ZERO_OPERATION_NONE;
     state.zero_pending_mask = 0U;
     if (result_code == MOTOR_ZERO_RESULT_OK) {
-        state.snapshot.fault_code = MOTOR_FAULT_NONE;
+        state.snapshot.fault_code = state.drive_fault_latched ? MOTOR_FAULT_DRIVE : MOTOR_FAULT_NONE;
     }
     taskEXIT_CRITICAL();
 }
@@ -713,6 +742,7 @@ bool motor_bridge_accept_command(const MotorBridgeCommand *command, uint32_t now
     else if (!disable && state.have_command && state.snapshot.mode != MOTOR_MODE_DISABLE &&
         (uint32_t)(now_ms - state.last_command_ms) > COMMAND_LOSS_LATCH_MS)
         state.communication_loss_latched = true;
+    if (!disable && state.drive_fault_latched) fault = MOTOR_FAULT_DRIVE;
     if (!disable && state.communication_loss_latched) fault = MOTOR_FAULT_COMMAND_LOSS_LATCHED;
     if (!disable && bench_latched_fault()) fault = bench_latched_fault();
     if (fault != MOTOR_FAULT_NONE) {
@@ -739,7 +769,9 @@ bool motor_bridge_accept_command(const MotorBridgeCommand *command, uint32_t now
     state.have_command = true;
     state.last_command_ms = now_ms;
     state.snapshot.last_command_sequence = command->sequence;
-    state.snapshot.fault_code = state.communication_loss_latched ? MOTOR_FAULT_COMMAND_LOSS_LATCHED : bench_latched_fault();
+    state.snapshot.fault_code = state.communication_loss_latched ? MOTOR_FAULT_COMMAND_LOSS_LATCHED :
+        bench_latched_fault() ? bench_latched_fault() :
+        (state.drive_fault_latched ? MOTOR_FAULT_DRIVE : MOTOR_FAULT_NONE);
     set_mode(command->mode);
     taskEXIT_CRITICAL(); return true;
 }
@@ -747,7 +779,7 @@ bool motor_bridge_accept_command(const MotorBridgeCommand *command, uint32_t now
 bool motor_bridge_accept_command_v2(const MotorCommandV2 *command, uint32_t now_ms)
 {
     taskENTER_CRITICAL();
-    uint16_t fault = state.communication_loss_latched ? MOTOR_FAULT_COMMAND_LOSS_LATCHED : state.snapshot.fault_code;
+    uint16_t fault = state.communication_loss_latched ? MOTOR_FAULT_COMMAND_LOSS_LATCHED : drive_fault_code();
     if (bench_latched_fault()) fault = bench_latched_fault();
     if (!state.initialized || state.zero_snapshot.busy) fault = MOTOR_FAULT_INIT;
     uint16_t error = MV2_OK;
@@ -810,13 +842,26 @@ MotorControlResponse motor_bridge_control_request(const MotorControlRequest *req
         taskEXIT_CRITICAL(); return denied;
     }
 #endif
-    uint16_t fault = state.communication_loss_latched ? MOTOR_FAULT_COMMAND_LOSS_LATCHED : state.snapshot.fault_code;
+    uint16_t fault = state.communication_loss_latched ? MOTOR_FAULT_COMMAND_LOSS_LATCHED : drive_fault_code();
     if (bench_latched_fault()) fault = bench_latched_fault();
     if (!state.initialized || state.zero_snapshot.busy) fault = MOTOR_FAULT_INIT;
+    bool replay = state.control.have_request && state.control.last_request.source_id == request->source_id &&
+        state.control.last_request.operation_id == request->operation_id;
     MotorControlResponse response = motor_v2_request(&state.control, request,
-        disabled_proven(now_ms) && (request->action != 1U || request->control_mode != 2U ||
-            stationary_disabled(request->active_joint_mask, now_ms)),
+        request->action == MV2_RECOVER ? recovery_ready(request->active_joint_mask, now_ms) :
+        (disabled_proven(now_ms) && (request->action != 1U || request->control_mode != 2U ||
+            stationary_disabled(request->active_joint_mask, now_ms))),
         fault, state.snapshot.last_command_sequence, now_ms);
+    if (response.accepted && request->action == MV2_RECOVER && !replay) {
+        state.recovery_sent_mask = 0;
+        state.recovery_tx_drained = state.recovery_stable = false;
+        /* Discard every old target, including MIT fallback state. */
+        memset(&state.command_v2, 0, sizeof(state.command_v2));
+        memset(&state.command, 0, sizeof(state.command));
+        state.command.mode = MOTOR_MODE_DISABLE;
+        state.have_command = false;
+        state.using_v2 = false;
+    }
     if (response.accepted && request->action == 4U) {
 #if MOTOR_BENCH_JOINT7_POSVEL
         motor_bench_profile_cancel(&motor_bench_profile, now_ms);
@@ -837,7 +882,7 @@ void motor_bridge_get_control_snapshot(MotorControlSnapshot *snapshot)
         if (state.motor_enabled[i]) snapshot->enabled_joint_mask |= 1U << i;
     snapshot->last_command_sequence = state.snapshot.last_command_sequence;
     snapshot->mode = state.snapshot.mode;
-    snapshot->fault_code = state.communication_loss_latched ? MOTOR_FAULT_COMMAND_LOSS_LATCHED : state.snapshot.fault_code;
+    snapshot->fault_code = state.communication_loss_latched ? MOTOR_FAULT_COMMAND_LOSS_LATCHED : drive_fault_code();
     taskEXIT_CRITICAL();
 }
 
@@ -980,8 +1025,12 @@ static void consume_feedback(uint32_t now_ms)
                     state.snapshot.fault_code = MOTOR_FAULT_FEEDBACK_TIMEOUT;
                     set_mode(MOTOR_MODE_DISABLE);
                 } else if (feedback.status_code >= DAMIAO_STATUS_OVER_VOLTAGE) {
+                    state.drive_fault_latched = true;
                     state.snapshot.fault_code = MOTOR_FAULT_DRIVE;
-                    set_mode(MOTOR_MODE_DISABLE);
+                    /* Keep an explicit recovery pending while the old fault clears.
+                     * Every other path still cancels configuration and disables. */
+                    if (!(state.control.switching && state.control.last_request.action == MV2_RECOVER &&
+                          state.snapshot.mode == MOTOR_MODE_DISABLE)) set_mode(MOTOR_MODE_DISABLE);
                 }
                 break;
             }
@@ -1020,6 +1069,42 @@ static bool enforce_joint7_bench_feedback(uint32_t now_ms, bool was_active)
 }
 #endif
 
+/* Bounded, nonblocking maintenance. No enable, target, mode write or zeroing. */
+static void recovery_step(uint32_t now)
+{
+    MotorControlV2 *c = &state.control;
+    if (!c->switching || c->last_request.action != MV2_RECOVER) return;
+    uint16_t error = MV2_OK;
+    if (state.communication_loss_latched || bench_latched_fault() ||
+        !state.drive_fault_latched || (state.snapshot.fault_code && state.snapshot.fault_code != MOTOR_FAULT_DRIVE)) error = MV2_FAULT;
+    else if (!recovery_ready(c->config_mask, now)) error = MV2_NOT_DISABLED;
+    else if (now - c->phase_at >= 2000U) error = MV2_TIMEOUT;
+    if (error) { motor_v2_recovery_finish(c, error); request_disable(); return; }
+    for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i) {
+        if (!(c->config_mask & (1U << i)) || (state.recovery_sent_mask & (1U << i))) continue;
+        if (!fdcan1_tx_free()) return;
+        uint8_t data[DAMIAO_DLC]; damiao_encode_clear_error_cmd(data);
+        if (!send_frame(control_can_id(i), data)) {
+            motor_v2_recovery_finish(c, MV2_READBACK); request_disable(); return;
+        }
+        state.recovery_sent_mask |= 1U << i;
+    }
+    if (!state.recovery_tx_drained) {
+        if (!fdcan1_tx_empty()) return;
+        state.recovery_tx_drained = true; state.recovery_tx_at = now;
+        return;
+    }
+    bool clean = disabled_proven(now);
+    for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i)
+        clean = clean && (int32_t)(state.received_feedback_ms[i] - state.recovery_tx_at) > 0;
+    if (!clean) { state.recovery_stable = false; return; }
+    if (!state.recovery_stable) { state.recovery_stable = true; state.recovery_stable_at = now; return; }
+    if (now - state.recovery_stable_at < 200U) return;
+    state.drive_fault_latched = false;
+    state.snapshot.fault_code = MOTOR_FAULT_NONE;
+    motor_v2_recovery_finish(c, MV2_OK);
+}
+
 static void control_step_locked(uint32_t now_ms)
 {
     uint8_t data[DAMIAO_DLC];
@@ -1050,6 +1135,7 @@ static void control_step_locked(uint32_t now_ms)
     }
 #endif
     if (state.disable_pending || state.disable_tx_wait) return;
+    recovery_step(now_ms);
     motor_v2_step(&state.control, disabled_proven(now_ms) &&
         (state.control.target_mode != 2U || stationary_disabled(state.control.config_mask, now_ms)),
         now_ms, runtime_register_send, NULL);
@@ -1299,6 +1385,7 @@ void motor_bridge_get_snapshot(MotorBridgeSnapshot *snapshot)
     taskENTER_CRITICAL();
     *snapshot = state.snapshot;
     if (state.communication_loss_latched) snapshot->fault_code = MOTOR_FAULT_COMMAND_LOSS_LATCHED;
+    else if (!snapshot->fault_code && state.drive_fault_latched) snapshot->fault_code = MOTOR_FAULT_DRIVE;
     taskEXIT_CRITICAL();
 }
 

@@ -1034,3 +1034,14 @@ The offline decoder `scripts/decode_joint7_bench_ros.py` reads saved JSON/JSONL;
 it does not open ROS, serial or network connections. Keep original ROS messages
 alongside the decoded report. A complete retained trace still cannot prove
 unobserved peaks, missing ISR frames, actual wire transmission or safe motion.
+
+
+## 协议版本 3：驱动故障恢复
+
+`MotorControlStatus.protocol_version=3` 表示在现有 V2 序列化布局上支持 `MotorControl.action=5`（RECOVER）。消息字段和服务字段不变；调用方使用 action 数值 5，先升级 Bridge/桌面再升级固件。版本 2 不支持此动作。其余配置、许可及控制帧语义不变。
+
+恢复请求必须带当前 boot_id/expected_control_epoch、非零 source_id/operation_id、非零七轴 active_joint_mask、最新 DISABLE sequence；control_mode 与 lease_id 均为 0。只允许恢复 DRIVE（7），拒绝通信丢失锁存、台架故障、维护忙和其他故障。请求方必须先确认支撑、排除阻碍及冷却。固件独立验证实际 STOP 已完成、七轴 STOP 后新鲜反馈、速度绝对值不超过 0.05 rad/s、已知驱动模式；未选轴必须失能，所选轴只允许失能或驱动故障码 8..E。
+
+控制循环按实际驱动模式的 CAN ID 向选中轴发送一次 `FF FF FF FF FF FF FF FB`（清错误），例如 joint3 MIT=0x003、POS_VEL=0x103。队列拥塞时非阻塞等待，发送失败立即失败。FIFO 排空后必须收到七轴更新的反馈，全部为失能、无驱动错误且稳定 200 ms；2 s 总超时。成功才清除 DRIVE 锁存，operation_state=SUCCESS、error_code=0、control_epoch 增加、owner/lease/selected mask 清零。反馈丢失、错误未消除、使能/运动或其他故障使事务失败，保持失能并请求 STOP。
+
+DISABLE、普通命令及零位维护结果不能清除此驱动故障锁存。显式 DISABLE 取消进行中的恢复；同 operation 重放只返回缓存受理结果，不再次清错。恢复不执行 FC 使能、FE 设置零位、驱动模式修改或运动目标，恢复成功不恢复之前的控制会话。状态码 0xC 为线圈过温；清错成功只证明当前读回正常，不证明机械阻碍或发热原因已根治。

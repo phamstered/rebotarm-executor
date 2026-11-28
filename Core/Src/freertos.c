@@ -867,7 +867,7 @@ static void publish_motor_control_status(void)
   motor_bridge_get_control_snapshot(&snapshot);
   MotorControlV2 *control = &snapshot.control;
   motor_control_message.header.stamp = status_message.header.stamp;
-  motor_control_message.protocol_version = 2;
+  motor_control_message.protocol_version = 3; /* V2 wire layout + action 5 drive recovery. */
   motor_control_message.boot_id = control->boot_id;
   motor_control_message.control_epoch = control->control_epoch;
   motor_control_message.owner_source_id = control->owner_source_id;

@@ -8,9 +8,10 @@ static uint32_t clock_ms;
 static BspFdcanFrame sent[256], received[128];
 static unsigned tx_count, rx_count, rx_pos;
 static bool tx_empty = true;
+static uint32_t tx_free = 8;
 static bool tick_advancing, fail_send;
 bool fdcan1_tx_empty(void) { return tx_empty; }
-uint32_t fdcan1_tx_free(void) { return 8U; }
+uint32_t fdcan1_tx_free(void) { return tx_free; }
 uint32_t HAL_GetTick(void) { return tick_advancing ? clock_ms++ : clock_ms; }
 uint8_t fdcanx_send_data(FDCAN_HandleTypeDef *h, uint16_t id, uint8_t *data, uint32_t len)
 {
@@ -51,7 +52,7 @@ static void fixture(void)
     for(unsigned i=0;i<7;++i) { state.control.control_modes[i]=1; state.control.position_min[i]=-2; state.control.position_max[i]=2; state.control.velocity_limit_max[i]=1; state.snapshot.last_feedback_ms[i]=100; state.received_feedback_ms[i]=100; }
     state.disable_ms=99;
     state.control.pos_vel_supported_mask=1; clock_ms=100;tx_count=rx_count=rx_pos=0;
-    tick_advancing=fail_send=false;
+    tick_advancing=fail_send=false; tx_free=8; tx_empty=true;
 #if MOTOR_BENCH_JOINT7_POSVEL
     memset((void *)&motor_bench_diagnostics,0,sizeof(motor_bench_diagnostics));
     memset((void *)&motor_bench_loop_diagnostics,0,sizeof(motor_bench_loop_diagnostics));
@@ -221,8 +222,107 @@ static void test_feedback_tolerance(void)
     }
 }
 #endif
+static void fault_feedback(unsigned axis, uint8_t status)
+{
+    feedback(axis, false); received[rx_count-1].data[0] |= status << 4;
+}
+static MotorControlRequest recovery_fixture(void)
+{
+    fixture(); state.have_disable=true; state.drive_status[2]=0xc;
+    state.snapshot.fault_code=MOTOR_FAULT_DRIVE; state.drive_fault_latched=true;
+    state.control.control_modes[2]=2;
+    return (MotorControlRequest){.action=MV2_RECOVER,.operation_id=1,.boot_id=42,
+        .expected_control_epoch=1,.source_id=5,.active_joint_mask=4,.disable_sequence=0};
+}
+static void recovery_feedback_step(uint32_t at, bool fault)
+{
+    clock_ms=at;rx_count=rx_pos=0;tx_count=0;
+    for(unsigned i=0;i<7;i++) fault_feedback(i, i==2 && fault ? 0xc : 0);
+    motor_bridge_control_step(at);
+    for(unsigned i=0;i<tx_count;i++) {
+        if(sent[i].id==0x7ff) continue; /* read feedback only */
+        assert(sent[i].data[7]==0xfb || sent[i].data[7]==0xfd);
+        if(sent[i].data[7]==0xfb) assert(sent[i].id==0x103);
+    }
+}
+static void test_drive_recovery(void)
+{
+    MotorControlRequest r=recovery_fixture();
+    assert(motor_bridge_control_request(&r,100).accepted);
+    recovery_feedback_step(101,true);
+    assert(state.control.switching && state.recovery_sent_mask==4);
+    assert(tx_count>=1 && sent[0].id==0x103 && sent[0].data[7]==0xfb);
+    for(unsigned i=0;i<7;i++) assert(sent[0].data[i]==0xff);
+    /* A replay cannot clear twice or restart the deadline. */
+    assert(motor_bridge_control_request(&r,102).accepted);
+    assert(state.recovery_sent_mask==4);
+    recovery_feedback_step(102,false);
+    assert(state.snapshot.fault_code==7 && state.control.switching);
+    for(unsigned t=152;t<=302;t+=50) recovery_feedback_step(t,false);
+    assert(!state.control.switching && state.control.operation_state==MV2_SUCCESS);
+    assert(state.snapshot.fault_code==0 && disabled_proven(302));
+    assert(!state.control.owner_source_id && !state.control.lease_id && !state.have_command);
+    assert(state.control.control_epoch==2 && state.snapshot.mode==3);
+    assert(motor_bridge_control_request(&r,303).accepted); /* cached result only */
+    assert(!state.control.switching && !state.control.lease_id);
+    /* Persistent/reappearing error must never clear the MCU latch. */
+    r=recovery_fixture();assert(motor_bridge_control_request(&r,100).accepted);
+    for(unsigned t=101;t<2151;t+=50) recovery_feedback_step(t,true);
+    assert(state.control.operation_state==MV2_FAILURE && state.snapshot.fault_code==7);
+    /* Old pre-clear feedback cannot complete the transaction. */
+    r=recovery_fixture();assert(motor_bridge_control_request(&r,100).accepted);
+    recovery_feedback_step(101,true);
+    for(unsigned i=0;i<7;i++) state.drive_status[i]=0;
+    recovery_step(102);assert(state.control.switching && state.snapshot.fault_code==7);
+    /* Explicit STOP cancels recovery; no automatic retry. */
+    MotorBridgeCommand stop=disable(1); assert(motor_bridge_accept_command(&stop,103));
+    assert(!state.control.switching && state.control.operation_state==MV2_CANCELLED && state.snapshot.fault_code==7);
+    assert(motor_bridge_control_request(&r,104).accepted);assert(!state.control.switching);
+    /* FIFO pressure cannot block the control loop or cause repeated FB. */
+    r=recovery_fixture();assert(motor_bridge_control_request(&r,100).accepted);
+    tx_free=0;recovery_step(101);assert(state.control.switching && tx_count==0);
+    tx_free=8;tx_empty=false;recovery_step(102);assert(tx_count==1 && !state.recovery_tx_drained);
+    recovery_step(103);assert(tx_count==1);tx_empty=true;recovery_step(104);
+    assert(state.recovery_tx_at==104 && state.recovery_tx_drained);
+    /* CAN error, enabled feedback, or unrelated fault cannot yield success. */
+    for(unsigned error=0;error<3;error++) {
+        r=recovery_fixture();assert(motor_bridge_control_request(&r,100).accepted);
+        if(error==0)fail_send=true;
+        if(error==1)state.drive_status[2]=1;
+        if(error==2)state.snapshot.fault_code=MOTOR_FAULT_CAN_TX;
+        recovery_step(101);fail_send=false;
+        assert(!state.control.switching && state.control.operation_state==MV2_FAILURE);
+        assert(state.drive_fault_latched && !state.control.lease_id);
+    }
+    /* MIT uses its actual CAN ID; clearing never sends FC/FE or register writes. */
+    r=recovery_fixture();state.control.control_modes[2]=1;
+    assert(motor_bridge_control_request(&r,100).accepted);recovery_step(101);
+    assert(tx_count==1 && sent[0].id==3 && sent[0].data[7]==0xfb);
+    /* A normal legacy command or maintenance result cannot erase the drive latch. */
+    r=recovery_fixture();state.control.control_modes[2]=1;
+    MotorBridgeCommand move={.mode=1,.sequence=1};
+    assert(!motor_bridge_accept_command(&move,101));assert(state.drive_fault_latched);
+    finish_zero_request(4,0,MOTOR_ZERO_RESULT_OK);assert(state.snapshot.fault_code==MOTOR_FAULT_DRIVE);
+    for(unsigned scenario=0;scenario<8;scenario++) {
+        r=recovery_fixture();
+        switch(scenario) {
+          case 0:r.boot_id=43;break;
+          case 1:r.active_joint_mask=0;break;
+          case 2:state.control.lease_id=1;break;
+          case 3:state.drive_status[1]=1;break;
+          case 4:state.snapshot.velocity[2]=0.1f;break;
+          case 5:state.snapshot.fault_code=11;state.communication_loss_latched=true;break;
+          case 6:state.received_feedback_ms[0]=0;break;
+          case 7:r.active_joint_mask=1;break; /* fault axis not selected */
+        }
+        assert(!motor_bridge_control_request(&r,100).accepted);
+        assert(tx_count==0);
+    }
+}
+
 int main(void)
 {
+    test_drive_recovery();
 #if MOTOR_POSVEL_URDF_PROFILE
     test_feedback_tolerance();
     for (unsigned axis=0;axis<7;axis++) {
