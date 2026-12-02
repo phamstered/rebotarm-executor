@@ -52,6 +52,7 @@
 #include <std_msgs/msg/u_int32_multi_array.h>
 #include <sensor_msgs/msg/joint_state.h>
 #include <microros_stm32h723_bridge/msg/joint_command.h>
+#include <microros_stm32h723_bridge/msg/joint_command_masked.h>
 #include <microros_stm32h723_bridge/msg/hardware_status.h>
 #include <microros_stm32h723_bridge/msg/joint_command_v2.h>
 #include <microros_stm32h723_bridge/msg/motor_control_status.h>
@@ -713,6 +714,7 @@ static sensor_msgs__msg__JointState joint_state_message;
 static sensor_msgs__msg__JointState zero_state_message;
 static microros_stm32h723_bridge__msg__HardwareStatus status_message;
 static microros_stm32h723_bridge__msg__JointCommand command_message;
+static microros_stm32h723_bridge__msg__JointCommandMasked command_masked_message;
 static std_msgs__msg__UInt32 zero_get_message;
 static std_msgs__msg__UInt32 zero_set_message;
 static std_msgs__msg__UInt32MultiArray zero_status_message;
@@ -822,6 +824,22 @@ static void joint_command_callback(const void *message)
   (void)motor_bridge_accept_command(&command, HAL_GetTick());
 }
 
+static void joint_command_masked_callback(const void *message)
+{
+  const microros_stm32h723_bridge__msg__JointCommandMasked *ros_command = message;
+  MotorBridgeCommand command = {0};
+  command.sequence = ros_command->sequence;
+  command.mode = ros_command->mode;
+  for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
+    command.position[i] = ros_command->position[i];
+    command.velocity[i] = ros_command->velocity[i];
+    command.kp[i] = ros_command->kp[i];
+    command.kd[i] = ros_command->kd[i];
+    command.effort[i] = ros_command->effort[i];
+  }
+  (void)motor_bridge_accept_masked_command(&command, ros_command->active_joint_mask, HAL_GetTick());
+}
+
 static void joint_command_v2_callback(const void *message)
 {
   const microros_stm32h723_bridge__msg__JointCommandV2 *input = message;
@@ -867,7 +885,7 @@ static void publish_motor_control_status(void)
   motor_bridge_get_control_snapshot(&snapshot);
   MotorControlV2 *control = &snapshot.control;
   motor_control_message.header.stamp = status_message.header.stamp;
-  motor_control_message.protocol_version = 3; /* V2 wire layout + action 5 drive recovery. */
+  motor_control_message.protocol_version = 4; /* Adds JointCommandMasked; status wire layout unchanged. */
   motor_control_message.boot_id = control->boot_id;
   motor_control_message.control_epoch = control->control_epoch;
   motor_control_message.owner_source_id = control->owner_source_id;
@@ -1189,6 +1207,7 @@ static bool init_ros_messages(void)
       !sensor_msgs__msg__JointState__init(&zero_state_message) ||
       !microros_stm32h723_bridge__msg__HardwareStatus__init(&status_message) ||
       !microros_stm32h723_bridge__msg__JointCommand__init(&command_message) ||
+      !microros_stm32h723_bridge__msg__JointCommandMasked__init(&command_masked_message) ||
       !microros_stm32h723_bridge__msg__JointCommandV2__init(&command_v2_message) ||
       !microros_stm32h723_bridge__msg__MotorControlStatus__init(&motor_control_message) ||
       !microros_stm32h723_bridge__srv__MotorControl_Request__init(&motor_control_request) ||
@@ -1277,6 +1296,7 @@ void StartMicrorosTask(void *argument)
       rcl_get_zero_initialized_subscription();
     rcl_subscription_t zero_set_subscription =
       rcl_get_zero_initialized_subscription();
+    rcl_subscription_t subscription_masked = rcl_get_zero_initialized_subscription();
     rcl_subscription_t subscription_v2 = rcl_get_zero_initialized_subscription();
     rcl_service_t motor_service = rcl_get_zero_initialized_service();
     rcl_timer_t timer = rcl_get_zero_initialized_timer();
@@ -1306,6 +1326,7 @@ void StartMicrorosTask(void *argument)
     bool node_ready = false;
     bool subscription_ready = false;
     bool subscription_v2_ready = false;
+    bool subscription_masked_ready = false;
     bool motor_service_ready = false;
     bool motor_control_publisher_ready = false;
     bool zero_get_subscription_ready = false;
@@ -1328,6 +1349,10 @@ void StartMicrorosTask(void *argument)
           &subscription, &node,
           ROSIDL_GET_MSG_TYPE_SUPPORT(microros_stm32h723_bridge, msg, JointCommand),
           "/stm32/joint_commands") == RCL_RET_OK;
+      subscription_masked_ready = rclc_subscription_init_best_effort(
+          &subscription_masked, &node,
+          ROSIDL_GET_MSG_TYPE_SUPPORT(microros_stm32h723_bridge, msg, JointCommandMasked),
+          "/stm32/joint_commands_masked") == RCL_RET_OK;
       subscription_v2_ready = rclc_subscription_init_best_effort(
           &subscription_v2, &node,
           ROSIDL_GET_MSG_TYPE_SUPPORT(microros_stm32h723_bridge, msg, JointCommandV2),
@@ -1397,7 +1422,7 @@ void StartMicrorosTask(void *argument)
       timer_ready = rclc_timer_init_default(
         &timer, &support, RCL_MS_TO_NS(4U), publish_timer_callback) == RCL_RET_OK;
     }
-    if (subscription_ready && subscription_v2_ready && motor_service_ready &&
+    if (subscription_ready && subscription_v2_ready && subscription_masked_ready && motor_service_ready &&
         motor_control_publisher_ready && zero_get_subscription_ready &&
         zero_set_subscription_ready && joint_publisher_ready &&
         status_publisher_ready && zero_state_publisher_ready &&
@@ -1411,13 +1436,15 @@ void StartMicrorosTask(void *argument)
       executor_ready = rclc_executor_init(
         &executor, &support.context,
 #if MOTOR_BENCH_JOINT7_POSVEL
-        7U,
+        8U,
 #else
-        6U,
+        7U,
 #endif
         &allocator) == RCL_RET_OK;
     }
     if (executor_ready &&
+        rclc_executor_add_subscription(&executor, &subscription_masked, &command_masked_message,
+                                       joint_command_masked_callback, ON_NEW_DATA) == RCL_RET_OK &&
         rclc_executor_add_subscription(&executor, &subscription_v2, &command_v2_message,
                                        joint_command_v2_callback, ON_NEW_DATA) == RCL_RET_OK &&
         rclc_executor_add_service(&executor, &motor_service, &motor_control_request,
@@ -1517,6 +1544,7 @@ void StartMicrorosTask(void *argument)
     }
     if (executor_ready) fini_result = rclc_executor_fini(&executor);
     if (timer_ready) fini_result = rcl_timer_fini(&timer);
+    if (subscription_masked_ready) fini_result = rcl_subscription_fini(&subscription_masked, &node);
     if (subscription_v2_ready) fini_result = rcl_subscription_fini(&subscription_v2, &node);
     if (motor_service_ready) fini_result = rcl_service_fini(&motor_service, &node);
     if (motor_control_publisher_ready) fini_result = rcl_publisher_fini(&motor_control_publisher, &node);

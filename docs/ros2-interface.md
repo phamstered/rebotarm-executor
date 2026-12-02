@@ -1045,3 +1045,13 @@ unobserved peaks, missing ISR frames, actual wire transmission or safe motion.
 控制循环按实际驱动模式的 CAN ID 向选中轴发送一次 `FF FF FF FF FF FF FF FB`（清错误），例如 joint3 MIT=0x003、POS_VEL=0x103。队列拥塞时非阻塞等待，发送失败立即失败。FIFO 排空后必须收到七轴更新的反馈，全部为失能、无驱动错误且稳定 200 ms；2 s 总超时。成功才清除 DRIVE 锁存，operation_state=SUCCESS、error_code=0、control_epoch 增加、owner/lease/selected mask 清零。反馈丢失、错误未消除、使能/运动或其他故障使事务失败，保持失能并请求 STOP。
 
 DISABLE、普通命令及零位维护结果不能清除此驱动故障锁存。显式 DISABLE 取消进行中的恢复；同 operation 重放只返回缓存受理结果，不再次清错。恢复不执行 FC 使能、FE 设置零位、驱动模式修改或运动目标，恢复成功不恢复之前的控制会话。状态码 0xC 为线圈过温；清错成功只证明当前读回正常，不证明机械阻碍或发热原因已根治。
+
+## MIT 掩码协议 v4
+
+新增 `/stm32/joint_commands_masked`，类型 `microros_stm32h723_bridge/msg/JointCommandMasked`。旧 `JointCommand` 消息布局和 `/stm32/joint_commands` 整组控制语义保持不变。新消息在 mode 后增加 `uint32 active_joint_mask`，bit 0–6 选择 joint1–joint7，其余字段与旧 MIT 相同。非 DISABLE 掩码必须是编译可用轴的非空子集；未选中轴的五个控制字段必须全部为零。
+
+仅选中轴会接收 FC 使能和 MIT 控制帧。零目标位置合法，不从位置或增益推断选择。超时 HOLD 保留掩码；超过通信丢失锁存时间后拒绝新运动，保持既有通信保护策略。掩码或旧/新 Topic 变更要求先显式 DISABLE 并以新鲜反馈证实输出关闭，旧整组发布者不能接管正在运行的掩码控制。未选中轴意外使能、驱动故障、反馈超时等现有保护仍有效。DISABLE 始终为全局停止，控制字段清零，sequence 继续校验。
+
+`MotorControlStatus.protocol_version=4` 宣告支持，状态线格式不变；MIT 运行/HOLD 中 selected_joint_mask 返回已接受掩码。需要同时部署 ROS 接口包、Bridge 和固件；旧版本不能通过将未选中通道清零来实现安全单轴 MIT。所有轴实际驱动模式仍须读回 MIT 才接受 MIT 指令。
+
+micro-ROS 生成脚本保证至少 6 个 subscription（含可选 bench）和 11 个 publisher。新增接口后必须重新生成 libmicroros.a 与头文件，不能仅复制消息头。

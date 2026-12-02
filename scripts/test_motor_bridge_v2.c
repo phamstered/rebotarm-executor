@@ -320,8 +320,77 @@ static void test_drive_recovery(void)
     }
 }
 
+static void test_masked_mit(void)
+{
+    /* Exhaust all nonempty subsets: no target/gain inference, no extra FC. */
+    for (uint32_t mask=1; mask<=MOTOR_BRIDGE_ACTIVE_JOINT_MASK; ++mask) {
+        fixture();
+        MotorBridgeCommand selected={0}; selected.mode=1; selected.sequence=1;
+        assert(motor_bridge_accept_masked_command(&selected,mask,100));
+        motor_bridge_control_step(101);
+        uint32_t enabled=0;
+        for(unsigned i=0;i<tx_count;++i) if(sent[i].data[7]==0xfc) {
+            for(unsigned axis=0;axis<7;++axis) if(sent[i].id==motor_ids[axis]) enabled|=1U<<axis;
+        }
+        assert(enabled==mask);
+    }
+
+    fixture();
+    MotorBridgeCommand c={0}; c.mode=1; c.sequence=1; c.kp[0]=10; c.kd[0]=1;
+    /* Zero is a valid target; selection must never be inferred from position. */
+    for (unsigned invalid=0; invalid<3; ++invalid) {
+        c.position[1]=invalid==2 ? 0.1f : 0;
+        assert(!motor_bridge_accept_masked_command(&c,invalid==0?0:invalid==1?128:1,100));
+        assert(!state.have_command); no_enable();
+    }
+    c.position[1]=0;
+    assert(motor_bridge_accept_masked_command(&c,1,100));
+    assert(!motor_bridge_accept_masked_command(&c,1,100)); /* stale sequence */
+    motor_bridge_control_step(101);
+    unsigned enables=0;
+    for(unsigned i=0;i<tx_count;++i) if(sent[i].data[7]==0xfc) {
+        assert(sent[i].id==motor_ids[0]); ++enables;
+    }
+    assert(enables==1);
+    clock_ms=102;feedback(0,true); tx_count=0; motor_bridge_control_step(102);
+    assert(tx_count>0);
+    for(unsigned i=0;i<tx_count;++i) if(sent[i].id!=0x7ff) assert(sent[i].id==motor_ids[0]);
+    MotorControlSnapshot snap; motor_bridge_get_control_snapshot(&snap);
+    assert(snap.enabled_joint_mask==1 && snap.control.selected_joint_mask==1);
+    c.sequence=2;
+    assert(!motor_bridge_accept_masked_command(&c,3,103));
+    assert(!motor_bridge_accept_command(&c,103)); /* legacy cannot widen selection */
+    assert(state.mit_joint_mask==1 && state.using_masked_mit);
+    assert(motor_bridge_accept_masked_command(&c,1,103));
+    refresh_feedback_times(204);tx_count=0;
+    motor_bridge_safety_step(204); motor_bridge_control_step(204);
+    assert(state.snapshot.mode==MOTOR_MODE_HOLD && state.mit_joint_mask==1);
+    for(unsigned i=0;i<tx_count;++i) if(sent[i].id!=0x7ff) assert(sent[i].id==motor_ids[0]);
+    refresh_feedback_times(604);tx_count=0;
+    motor_bridge_safety_step(604); motor_bridge_control_step(604);
+    assert(state.snapshot.mode==MOTOR_MODE_HOLD && state.motor_enabled[0]);
+    for(unsigned i=0;i<tx_count;++i) if(sent[i].id!=0x7ff) assert(sent[i].id==motor_ids[0]);
+    c=disable(3); assert(motor_bridge_accept_command(&c,605));
+    assert(state.snapshot.mode==MOTOR_MODE_DISABLE);
+    c.mode=1;c.sequence=4;
+    assert(!motor_bridge_accept_masked_command(&c,3,606)); /* STOP not yet proven */
+    /* Once STOP traffic drains and fresh disabled feedback arrives, selection can change. */
+    fixture();
+    c=disable(1);assert(motor_bridge_accept_command(&c,100));
+    motor_bridge_control_step(101);
+    clock_ms=102;for(unsigned axis=0;axis<7;++axis) feedback(axis,false);
+    motor_bridge_control_step(102);
+    assert(disabled_proven(102));
+    c.mode=1;c.sequence=2;assert(motor_bridge_accept_masked_command(&c,3,102));
+    assert(state.mit_joint_mask==3);
+    fixture(); c.mode=1;c.sequence=1;
+    assert(motor_bridge_accept_command(&c,100));
+    assert(state.mit_joint_mask==MOTOR_BRIDGE_ACTIVE_JOINT_MASK); /* legacy compatibility */
+}
+
 int main(void)
 {
+    test_masked_mit();
     test_drive_recovery();
 #if MOTOR_POSVEL_URDF_PROFILE
     test_feedback_tolerance();

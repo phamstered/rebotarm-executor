@@ -20,7 +20,7 @@ class PrepareTest(unittest.TestCase):
                 (source / 'test.msg').write_text('uint32 sample\n')
                 args = ['-DRMW_UXRCE_MAX_SERVICES=1']
                 if original is not None:
-                    args.append(f'-DRMW_UXRCE_MAX_PUBLISHERS={original}')
+                    args.extend([f'-DRMW_UXRCE_MAX_PUBLISHERS={original}', f'-DRMW_UXRCE_MAX_SUBSCRIPTIONS={original}'])
                 meta = {'names': {'rmw_microxrcedds': {'cmake-args': args}}, 'local': True}
                 path = generation / 'colcon.meta'
                 path.write_text(json.dumps(meta))
@@ -31,7 +31,8 @@ class PrepareTest(unittest.TestCase):
                 result = json.loads(first)
                 self.assertTrue(result['local'])
                 self.assertEqual(result['names']['rmw_microxrcedds']['cmake-args'], [
-                    '-DRMW_UXRCE_MAX_SERVICES=1', f'-DRMW_UXRCE_MAX_PUBLISHERS={expected}'])
+                    '-DRMW_UXRCE_MAX_SERVICES=1', f'-DRMW_UXRCE_MAX_PUBLISHERS={expected}',
+                    f'-DRMW_UXRCE_MAX_SUBSCRIPTIONS={max(6, original or 0)}'])
                 self.assertEqual((generation / 'extra_packages/microros_stm32h723_bridge/test.msg').read_text(),
                                  'uint32 sample\n')
 
