@@ -15,14 +15,16 @@ def prepare(root):
     meta_path = generation / 'colcon.meta'
     meta = json.loads(meta_path.read_text())
     args = meta.setdefault('names', {}).setdefault('rmw_microxrcedds', {}).setdefault('cmake-args', [])
-    prefix = '-DRMW_UXRCE_MAX_PUBLISHERS='
-    existing = [int(arg[len(prefix):]) for arg in args if arg.startswith(prefix)]
-    capacity = max([11, *existing])
-    args[:] = [arg for arg in args if not arg.startswith(prefix)]
-    args.append(f'{prefix}{capacity}')
+    for kind, minimum in [('PUBLISHERS', 11), ('SUBSCRIPTIONS', 6)]:
+        # Five normal subscriptions plus one opt-in bench request subscription.
+        prefix = f'-DRMW_UXRCE_MAX_{kind}='
+        existing = [int(arg[len(prefix):]) for arg in args if arg.startswith(prefix)]
+        capacity = max([minimum, *existing])
+        args[:] = [arg for arg in args if not arg.startswith(prefix)]
+        args.append(f'{prefix}{capacity}')
     meta_path.write_text(json.dumps(meta, indent=4) + '\n')
     shutil.copytree(root / 'interfaces/microros_stm32h723_bridge', target, dirs_exist_ok=True)
-    print(f'Installed firmware interface overlay; publisher pool >= {capacity}')
+    print('Installed firmware interface overlay; publishers >= 11, subscriptions >= 6')
 
 
 if __name__ == '__main__':

@@ -119,6 +119,7 @@ MotorControlResponse motor_bridge_control_request(const MotorControlRequest *req
 bool motor_bridge_accept_command_v2(const MotorCommandV2 *command, uint32_t now_ms);
 void motor_bridge_init(void);
 bool motor_bridge_accept_command(const MotorBridgeCommand *command, uint32_t now_ms);
+bool motor_bridge_accept_masked_command(const MotorBridgeCommand *command, uint32_t mask, uint32_t now_ms);
 void motor_bridge_control_step(uint32_t now_ms);
 void motor_bridge_safety_step(uint32_t now_ms);
 void motor_bridge_get_snapshot(MotorBridgeSnapshot *snapshot);

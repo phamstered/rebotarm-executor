@@ -7,6 +7,7 @@ find_package(std_msgs REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/JointCommand.msg"
+  "msg/JointCommandMasked.msg"
   "msg/JointCommandV2.msg"
   "msg/MotorControlStatus.msg"
   "srv/MotorControl.srv"

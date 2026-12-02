@@ -75,6 +75,8 @@ typedef struct {
     MotorCommandV2 command_v2;
     MotorControlV2 control;
     bool using_v2;
+    bool using_masked_mit;
+    uint32_t mit_joint_mask;
     uint32_t recovery_sent_mask, recovery_tx_at, recovery_stable_at;
     bool recovery_tx_drained, recovery_stable;
     /* One asynchronous precise-position transaction per granted V2 lease. */
@@ -722,7 +724,7 @@ void motor_bridge_init(void)
     taskEXIT_CRITICAL();
 }
 
-bool motor_bridge_accept_command(const MotorBridgeCommand *command, uint32_t now_ms)
+static bool accept_mit_command(const MotorBridgeCommand *command, uint32_t mask, bool masked, uint32_t now_ms)
 {
     taskENTER_CRITICAL();
     bool disable = command->mode == MOTOR_MODE_DISABLE;
@@ -734,6 +736,20 @@ bool motor_bridge_accept_command(const MotorBridgeCommand *command, uint32_t now
     }
 #endif
     uint16_t fault = disable ? MOTOR_FAULT_NONE : validate_command(command);
+    if (!disable && masked) {
+        if (!mask || (mask & ~MOTOR_BRIDGE_ACTIVE_JOINT_MASK)) fault = MOTOR_FAULT_COMMAND_LIMIT;
+        for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i) {
+            if (!(mask & (1U << i)) && (command->position[i] != 0.0f ||
+                command->velocity[i] != 0.0f || command->kp[i] != 0.0f ||
+                command->kd[i] != 0.0f || command->effort[i] != 0.0f))
+                fault = MOTOR_FAULT_COMMAND_LIMIT;
+        }
+    }
+    /* A stream cannot widen or replace its selection before a proven STOP.
+     * This also prevents a legacy full-arm publisher from taking over masked MIT. */
+    if (!disable && state.have_command &&
+        (state.using_v2 || state.using_masked_mit != masked || state.mit_joint_mask != mask) &&
+        !disabled_proven(now_ms)) fault = MOTOR_FAULT_CONTROL_MODE;
     if (!state.initialized && !disable) fault = MOTOR_FAULT_INIT;
     else if (!disable && !motor_v2_mit_allowed(&state.control)) fault = MOTOR_FAULT_CONTROL_MODE;
     else if (state.have_command && !sequence_is_newer(command->sequence, state.snapshot.last_command_sequence))
@@ -765,7 +781,10 @@ bool motor_bridge_accept_command(const MotorBridgeCommand *command, uint32_t now
         state.have_disable = true;
         request_disable();
         motor_v2_disable(&state.control);
-    } else { state.using_v2 = false; state.have_disable = false; }
+    } else {
+        state.using_v2 = false; state.have_disable = false;
+        state.using_masked_mit = masked; state.mit_joint_mask = mask;
+    }
     state.have_command = true;
     state.last_command_ms = now_ms;
     state.snapshot.last_command_sequence = command->sequence;
@@ -774,6 +793,16 @@ bool motor_bridge_accept_command(const MotorBridgeCommand *command, uint32_t now
         (state.drive_fault_latched ? MOTOR_FAULT_DRIVE : MOTOR_FAULT_NONE);
     set_mode(command->mode);
     taskEXIT_CRITICAL(); return true;
+}
+
+bool motor_bridge_accept_command(const MotorBridgeCommand *command, uint32_t now_ms)
+{
+    return accept_mit_command(command, MOTOR_BRIDGE_ACTIVE_JOINT_MASK, false, now_ms);
+}
+
+bool motor_bridge_accept_masked_command(const MotorBridgeCommand *command, uint32_t mask, uint32_t now_ms)
+{
+    return accept_mit_command(command, mask, true, now_ms);
 }
 
 bool motor_bridge_accept_command_v2(const MotorCommandV2 *command, uint32_t now_ms)
@@ -876,6 +905,8 @@ void motor_bridge_get_control_snapshot(MotorControlSnapshot *snapshot)
 {
     taskENTER_CRITICAL();
     snapshot->control = state.control;
+    if (!state.using_v2 && state.using_masked_mit && state.snapshot.mode != MOTOR_MODE_DISABLE)
+        snapshot->control.selected_joint_mask = state.mit_joint_mask;
     snapshot->disabled_verified = disabled_proven(HAL_GetTick());
     snapshot->enabled_joint_mask = 0;
     for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i)
@@ -1222,7 +1253,7 @@ static void control_step_locked(uint32_t now_ms)
         }
     }
 
-    uint32_t selected = state.using_v2 ? state.command_v2.active_joint_mask : MOTOR_BRIDGE_ACTIVE_JOINT_MASK;
+    uint32_t selected = state.using_v2 ? state.command_v2.active_joint_mask : state.mit_joint_mask;
     bool all_enabled = true;
     for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
         if (!(selected & (1U << i))) {
