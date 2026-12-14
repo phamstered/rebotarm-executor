@@ -1,5 +1,9 @@
 # Repository Guidelines
 
+## Mandatory documentation rule
+
+**Code wins.** For every code change, check all affected documentation and update it in the same change. If documentation conflicts with the current implementation, verify the behavior in code and correct the documentation. Never change working code solely to match outdated documentation. For shared interfaces, check and update the affected documentation in the desktop, ROS 2 stack, and STM32 firmware repositories. The work is incomplete until the documentation matches the implementation.
+
 ## Project Structure & Module Organization
 
 Application startup and FreeRTOS tasks live in `Core/Src/`, with headers in `Core/Inc/`. Damiao and FDCAN modules belong in `User/`; USB CDC is under `USB_DEVICE/`, telemetry under `vofa+/`, notes under `docs/`, and utilities under `scripts/`. Treat `Drivers/`, `Middlewares/`, and `.ioc`-generated files as vendor/CubeMX-managed code.
@@ -25,7 +29,7 @@ Every change must compile in Debug; build Release when changing optimization-sen
 
 ## ROS 2 Interface Contract
 
-[`docs/ros2-interface.md`](docs/ros2-interface.md) is the authoritative firmware interface reference. Any change to a topic name, message type or field meaning, joint ordering, QoS, publish rate, control mode, limit, timeout, fault code, or maintenance command must update that document in the same patch. Keep documented behavior aligned with the implementation, including incomplete modes.
+[`docs/ros2-interface.md`](docs/ros2-interface.md) documents the firmware interface as implemented. Any change to a topic name, message type or field meaning, joint ordering, QoS, publish rate, control mode, limit, timeout, fault code, or maintenance command must update that document in the same patch. Keep documented behavior aligned with the implementation, including incomplete modes.
 
 Use [`docs/microros-session-stability.md`](docs/microros-session-stability.md)
 for the non-moving 100 Hz XRCE load test and Agent reconnect checks.
