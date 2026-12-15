@@ -48,8 +48,9 @@ float32[7] effort
 - `header` 当前不参与固件校验；安全超时使用 STM32 单调时钟。
 - `sequence` 必须按 uint32 回绕规则严格递增，重复或旧序号被拒绝。
 - `position` 单位 rad，`velocity` 单位 rad/s，`effort` 单位 Nm；数组按本文关节顺序排列。
-- 非 DISABLE 命令所有数值必须有限；应用层要求 `kp >= 0`、`kd >= 0`、`|effort| <= 10 Nm`，
-  不再为 kp/kd 设置额外的上限。这里的 effort 限制是独立的应用层安全策略。
+- 非 DISABLE 命令所有数值必须有限，要求 `kp >= 0`、`kd >= 0`。
+- 普通与掩码 MIT 使用相同的电机侧前馈上限。joint1–3 为 ±24.3 N·m，joint4–6 及夹爪为 ±6.3 N·m。
+  接受 float32 边界。任一轴越限按故障 3 拒绝整帧，不更新序列和命令时间。掩码外仍须全零。
 - 电机 MIT 协议本身的增益量程仍为 `0 <= kp <= 500`、`0 <= kd <= 5`。
   超出协议量程的增益在报文编码时会钳制；例如命令 `kd=6` 实际编码为 `kd=5`。
 - JointCommand 层不限制 position/velocity；超出对应电机 MIT 编码范围的值会在
@@ -62,19 +63,28 @@ float32[7] effort
 
 MIT 报文只传输归一化后的 16/12-bit 整数，不携带上述量程。固件量程必须与电机
 型号一致；例如把 DM4340P 错按 ±5 Nm 编码，会让电机把 1 Nm 命令解释为约
-5.6 Nm。当前 `|effort| <= 10 Nm` 的安全限制不超过两种电机的协议力矩范围，因此
-正常命令不会因协议力矩量程而被钳制。
+5.6 Nm。12 位整数编码向下取整，固件在负向边界留出一个量化步长，确保解码后仍在限幅内。
+
+上限取 [DM-J4340P-2EC V1.0](https://doc.switch-science.com/media/files/5e033168-99f1-4d2d-b758-e03192a1f071.pdf#page=11)
+和 [DM-J4310-2EC V1.1](https://damiao.enactic.ai/assets/files/dm-j4310-2ec-v1.1-zh-5d089e0b013d8e2fc203c5b670008a66.pdf#page=9)
+标称峰值 27 和 7 N·m 的 90%。对应额定力矩为 9 和 3 N·m。装机前核对实际型号与版本。
+该限制仅约束瞬时前馈，PD 项仍会叠加。固件不按持续时间或温升折算限幅，长期静载必须另核对额定能力。
+部署时先停止命令源并确认输出关闭，同步升级主机和固件。旧固件会拒绝超过 10 N·m 的帧并忽略 HOLD 前馈。
+原来依赖 HOLD 忽略非零 effort 的发布者必须显式清零不需要的通道。
 
 控制模式：
 
 | 值 | 模式 | 当前行为 |
 |---|---|---|
-| 0 | `HOLD` | 首次进入时锁存实测位置；发送速度 0、力矩 0，并沿用命令的 kp/kd。 |
+| 0 | `HOLD` | 首次进入锁存实测位置，目标速度 0。主动 HOLD 的每帧更新 kp/kd 和 effort，不重锁位置。 |
 | 1 | `TRACK` | 直接执行 position、velocity、kp、kd、effort。 |
 | 2 | `RETURN` | 当前与 TRACK 使用相同控制路径；尚未实现自动回零或限速轨迹。 |
 | 3 | `DISABLE` | 向所有电机发送 DISABLE；其余数组字段不产生驱动输出。 |
 
-TRACK 命令超过 100 ms 未更新时进入 HOLD；超过 500 ms 锁存通信丢失故障并
+MIT 仅使用模式匹配、无故障且 MCU 接收时间距今不超过 100 ms 的合法前馈。超时、
+模式不符或故障时前馈归零。显式 HOLD 也要持续更新；超时从 TRACK 自动进入保护 HOLD
+时不会重放旧力矩。RETURN 超过 100 ms 也清零前馈，位置和速度路径保持原逻辑。
+非 DISABLE 超过 500 ms 锁存通信丢失故障并
 拒绝后续运动命令；新序号的 DISABLE 始终可用。锁存后需要安全回零并重启才能恢复，不能通过 Agent 重连解除。
 零点维护执行期间普通 JointCommand 也会被拒绝。
 
@@ -189,7 +199,7 @@ uint16 fault_code
 
 | 阶段 | 固件期望 | 说明 |
 |---|---|---|
-| 静置 / 采样 | `mode = HOLD (0)` | 首次进入 HOLD 时锁存实测位置；发送 **速度 0、力矩 0**，沿用命令的 kp/kd（见上文 HOLD 行为） |
+| 静置 / 采样 | `mode = HOLD (0)` | 首次进入 HOLD 时锁存实测位置；发送零目标速度，沿用有效命令的 kp/kd 和前馈（见上文 HOLD 行为） |
 | 换姿激励 | 短暂 `mode = TRACK (1)` | 到位后 host 立即回到 HOLD |
 | 测量 | 无额外 API | 持续读 `/stm32/joint_states` 与 `/stm32/status` |
 | Abort / cancel | host 下发 HOLD | **不**自动 DISABLE；DISABLE 仅走现有 `mode=3` / `safe_stop` / 反馈超时等路径 |
@@ -197,10 +207,8 @@ uint16 fault_code
 Host 必须在会话内按桥接频率 **持续发送** `JointCommand`（与正常 HOLD/TRACK 相同），不得停发。
 固件 **不**接受 Goal 里的 `command_timeout_ms` 运行时改写；超时为编译期常量（见下）。
 
-> **与草案对齐说明（HOLD + effort）**：ros2-stack 草案 §2.5 写「HOLD 时 `effort[]` = 重力前馈」。
-> **当前固件 HOLD 将 MIT 力矩通道置 0**（仅用锁存位置 + kp/kd）。需要前馈力矩时，host 应在
-> 到位后用 **TRACK、velocity≈0、effort=前馈** 保持，或等待后续 HOLD-with-effort 语义变更并同步 bump 本文。
-> 辨识采样本身只依赖 `JointState.effort` 反馈，不要求固件新增字段。
+> 主动 HOLD 由 host 逐帧提供重力前馈。辨识时同步记录已下发的前馈和
+> `JointState.effort` 实测力矩。无前馈的实验显式发送零，避免沿用上一阶段的力矩。
 
 ### 命令超时与命令丢失路径（§4.3）
 
@@ -209,7 +217,7 @@ Host 必须在会话内按桥接频率 **持续发送** `JointCommand`（与正�
 
 | 常量（固件） | 值 | 行为 |
 |---|---:|---|
-| `COMMAND_TIMEOUT_MS` | 100 | 处于 TRACK 且距上一帧合法命令超过此时长 → **进入 HOLD**（不置故障码） |
+| `COMMAND_TIMEOUT_MS` | 100 | MIT 前馈清零，TRACK 进入保护 HOLD（不置故障码） |
 | `COMMAND_LOSS_LATCH_MS` | 500 | 非 DISABLE 且距上一帧合法命令超过此时长 → 锁存 `fault_code = 11`，若电机已使能则 **HOLD**，否则 DISABLE；之后拒绝新运动命令（仍接受 DISABLE），需安全回零并重启恢复 |
 
 命令丢失后的固件行为摘要：

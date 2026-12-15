@@ -388,8 +388,116 @@ static void test_masked_mit(void)
     assert(state.mit_joint_mask==MOTOR_BRIDGE_ACTIVE_JOINT_MASK); /* legacy compatibility */
 }
 
+static const uint8_t *mit_frame(unsigned axis, uint32_t now)
+{
+    clock_ms = now;
+    refresh_feedback_times(now);
+    tx_count = 0;
+    motor_bridge_control_step(now);
+    for (unsigned j = 0; j < tx_count; ++j) {
+        if (sent[j].id == motor_ids[axis]) return sent[j].data;
+    }
+    assert(0 && "missing MIT frame");
+    return NULL;
+}
+
+static void test_mit_effort_limits(void)
+{
+    /* Use independent expectations and inspect the 12-bit wire value, including
+     * negative commands where a truncating encoder can exceed the magnitude. */
+    for (unsigned i = 0; i < 7; ++i) {
+        const float limit = i < 3 ? 24.3f : 6.3f;
+        const float range = i < 3 ? 28.0f : 10.0f;
+        for (int sign = -1; sign <= 1; sign += 2) {
+            for (unsigned mode = MOTOR_MODE_HOLD; mode <= MOTOR_MODE_RETURN; ++mode) {
+                fixture();
+                MotorBridgeCommand c = {.mode = mode, .sequence = 1};
+                c.effort[i] = sign * limit;
+                assert(motor_bridge_accept_masked_command(&c, 1U << i, 100));
+                state.motor_enabled[i] = true;
+                const uint8_t *frame = mit_frame(i, 101);
+                unsigned raw = ((frame[6] & 15U) << 8) | frame[7];
+                float actual = damiao_uint_to_float(raw, -range, range, 12);
+                assert(fabsf(actual) <= limit);
+                assert(fabsf(actual - c.effort[i]) <= 2.0f * range / 4095.0f);
+                /* No stale feed-forward even when the safety task runs later. */
+                frame = mit_frame(i, 201);
+                raw = ((frame[6] & 15U) << 8) | frame[7];
+                assert(raw == damiao_float_to_uint(0.0f, -range, range, 12));
+                c.effort[i] = sign * nextafterf(limit, INFINITY);
+                ++c.sequence;
+                assert(!motor_bridge_accept_masked_command(&c, 1U << i, 202));
+                assert(state.snapshot.fault_code == MOTOR_FAULT_COMMAND_LIMIT);
+                assert(state.last_command_ms == 100 && state.snapshot.last_command_sequence == 1);
+                fixture();
+                assert(!motor_bridge_accept_command(&c, 100));
+                assert(!state.have_command && state.snapshot.fault_code == MOTOR_FAULT_COMMAND_LIMIT);
+            }
+        }
+    }
+}
+
+static void test_mit_hold_feedforward(void)
+{
+    fixture();
+    MotorBridgeCommand c = {.mode = MOTOR_MODE_TRACK, .sequence = 1};
+    c.position[2] = 0.5f;
+    c.velocity[2] = 0.4f;
+    c.kp[2] = 30.0f;
+    c.kd[2] = 1.5f;
+    c.effort[2] = -7.0f;
+    assert(motor_bridge_accept_command(&c, 100));
+    for (unsigned i = 0; i < 7; ++i) state.motor_enabled[i] = true;
+    state.snapshot.position[2] = 0.125f;
+    uint8_t expected[8];
+    damiao_encode_mit_cmd(0.125f, 0, 0, 30, 1.5f, &motor_limits[2], expected);
+    refresh_feedback_times(201);
+    motor_bridge_safety_step(201);
+    assert(state.snapshot.mode == MOTOR_MODE_HOLD);
+    assert(!memcmp(mit_frame(2, 201), expected, 8)); /* No TRACK replay. */
+
+    c.mode = MOTOR_MODE_HOLD;
+    c.sequence++;
+    assert(motor_bridge_accept_command(&c, 202));
+    state.snapshot.position[2] = 0.25f;
+    damiao_encode_mit_cmd(0.125f, 0, -7, 30, 1.5f, &motor_limits[2], expected);
+    assert(!memcmp(mit_frame(2, 203), expected, 8));
+    c.effort[2] = 2.0f;
+    c.sequence++;
+    assert(motor_bridge_accept_command(&c, 204));
+    damiao_encode_mit_cmd(0.125f, 0, 2, 30, 1.5f, &motor_limits[2], expected);
+    assert(!memcmp(mit_frame(2, 304), expected, 8));
+    damiao_encode_mit_cmd(0.125f, 0, 0, 30, 1.5f, &motor_limits[2], expected);
+    assert(!memcmp(mit_frame(2, 305), expected, 8)); /* Even before safety tick. */
+    c.sequence++;
+    assert(motor_bridge_accept_command(&c, 306));
+    c.effort[2] = 0.0f;
+    c.sequence++;
+    assert(motor_bridge_accept_command(&c, 307));
+    assert(!memcmp(mit_frame(2, 307), expected, 8));
+    c.effort[2] = 2.0f;
+    c.sequence++;
+    assert(motor_bridge_accept_command(&c, 308));
+    c.effort[2] = NAN;
+    c.sequence++;
+    assert(!motor_bridge_accept_command(&c, 309));
+    assert(state.snapshot.fault_code == MOTOR_FAULT_NONFINITE_COMMAND);
+    assert(!memcmp(mit_frame(2, 309), expected, 8));
+    refresh_feedback_times(809);
+    motor_bridge_safety_step(809);
+    assert(state.communication_loss_latched && state.motor_enabled[2]);
+    assert(!memcmp(mit_frame(2, 809), expected, 8));
+    c.effort[2] = 1.0f;
+    assert(!motor_bridge_accept_command(&c, 810));
+    c = disable(8);
+    assert(motor_bridge_accept_command(&c, 811));
+    assert(state.command.effort[2] == 0 && state.snapshot.mode == MOTOR_MODE_DISABLE);
+}
+
 int main(void)
 {
+    test_mit_effort_limits();
+    test_mit_hold_feedforward();
     test_masked_mit();
     test_drive_recovery();
 #if MOTOR_POSVEL_URDF_PROFILE

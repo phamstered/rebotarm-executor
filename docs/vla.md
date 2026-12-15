@@ -38,7 +38,7 @@ STM32H723 固件 → FDCAN 1 Mbit/s → 达妙电机（250 Hz MIT）
 | `position[i]` | 控制器限速后的 VLA 目标角 | 直接作为 \( q_{ref} \) |
 | `velocity[i]` | 通常 0 或合成的前馈速度 | 直接作为 \( \dot q_{ref} \) |
 | `kp[i]` / `kd[i]` | 硬件接口参数 | 应用层只要求有限且 ≥ 0；协议编码时钳位到 kp 0–500、kd 0–5 |
-| `effort[i]` | 重力补偿力矩（未开启时为 0） | 要求 \|effort\| ≤ 10 Nm，否则整帧拒绝（fault 3） |
+| `effort[i]` | 重力补偿力矩（未开启时为 0） | joint1–3 上限 ±24.3 N·m，其他轴 ±6.3 N·m，超出拒绝整帧（fault 3） |
 | `sequence` | 单调递增 | 不比上一帧新则拒绝（fault 4） |
 
 > 应用层已移除 kp/kd 上限（commit `8e96ef5`），实际增益由上层参数决定，调高 kp 前务必先在低增益下验证。
@@ -50,7 +50,7 @@ VLA 推理慢或断流时，有**两层**保护，互不替代：
 | 层级 | 条件 | 行为 |
 |------|------|------|
 | `vla_position_controller` | 超过 `command_timeout_sec`（默认 0.2 s）没有新 chunk，或 chunk 含 NaN | 保持最后一次实际下发的位置（限速后的值，不是最后的目标）；ros2_control 仍持续下发 TRACK 帧 |
-| 固件 `COMMAND_TIMEOUT_MS` | **仅 TRACK 模式下**，100 ms 没收到合法 `JointCommand` | 自动切 **HOLD**：锁存当前位置，v=0、τ=0。RETURN（mode 2）下不做这一步，会一直执行最后一帧直到 500 ms 锁存 |
+| 固件 `COMMAND_TIMEOUT_MS` | 合法命令年龄超过 100 ms | MIT 前馈清零。仅 TRACK 自动切保护 HOLD，锁存当前位置、目标速度归零。RETURN 保留原位置和速度路径 |
 | 固件 `COMMAND_LOSS_LATCH_MS` | 非 DISABLE 状态（含 TRACK / HOLD / RETURN）下 500 ms 没有合法命令 | 锁存 `fault_code = 11`（CMD_LOSS），已使能则 HOLD，否则 DISABLE；**之后拒绝所有新命令，需安全回零并重启固件** |
 
 要点：
@@ -58,7 +58,7 @@ VLA 推理慢或断流时，有**两层**保护，互不替代：
 1. **VLA 推理延迟不会触发固件超时**，只要 ros2_control 的控制循环和 Agent 链路在跑（控制器会持续发保持帧）。
 2. 控制器有限速（默认 `max_delta_per_sec: 1.0`），chunk 需要持续发，单发一次只会走一小段。
 3. 触发固件超时的是 **ros2_control / Agent / USB 链路**中断，不是策略本身慢。
-4. 固件 HOLD 下 `effort = 0`，**没有重力补偿**；长时间 HOLD 时重关节会靠 kp/kd 硬扛重力，可能有下垂。
+4. 主动 MIT HOLD 接受持续更新的重力前馈，沿用锁存位置和零目标速度。保护 HOLD 不重放旧力矩，负载下仍可能下垂。峰值前馈限幅不保证持续负载能力，详见[接口说明](./ros2-interface.md)。
 5. fault 11 锁存后不能靠 Agent 重连解除，切换 VLA 前请确保链路稳定。
 
 ## 上线检查清单
@@ -78,7 +78,7 @@ VLA 推理慢或断流时，有**两层**保护，互不替代：
 | `fault_code` | 含义 | VLA 场景下最可能的原因 |
 |------|------|------|
 | 2 | 非有限值 | 上层把 NaN/Inf 合成进命令（控制器本应拦截，检查自定义节点） |
-| 3 | 命令超限 | 重力补偿 effort > 10 Nm，或 kp/kd 为负 |
+| 3 | 命令超限 | 前馈超过对应轴上限，或 kp/kd 为负 |
 | 4 | 序列号过期 | 有两个发布者同时写 `/stm32/joint_commands`（例如调试旁路没关） |
 | 6 / 7 | 反馈超时 / 驱动故障 | 硬件问题，与 VLA 无关；固件会 DISABLE |
 | 11 | 命令丢失锁存 | ros2_control 或 Agent 停了超过 500 ms；需回零并重启 |
