@@ -22,8 +22,14 @@
 #define ZERO_MAX_EFFORT_NM 0.50f
 #define ZERO_VERIFY_POSITION_RAD 0.05f
 
-/* Feed-forward effort retains an independent application-level safety limit. */
-#define COMMAND_EFFORT_LIMIT_NM 10.0f
+/* 90% of peak torque, not continuous ratings or MIT encoding ranges.
+ * Keep the inclusive float32 endpoints identical to the ROS command. */
+#define DM4340P_FF_MAX_NM (27.0f * 9.0f / 10.0f)
+#define DM4310_FF_MAX_NM  (7.0f * 9.0f / 10.0f)
+static const float effort_limits_nm[MOTOR_BRIDGE_JOINT_COUNT] = {
+    DM4340P_FF_MAX_NM, DM4340P_FF_MAX_NM, DM4340P_FF_MAX_NM,
+    DM4310_FF_MAX_NM, DM4310_FF_MAX_NM, DM4310_FF_MAX_NM, DM4310_FF_MAX_NM
+};
 
 extern FDCAN_HandleTypeDef hfdcan1;
 
@@ -37,8 +43,7 @@ static const uint16_t feedback_ids[MOTOR_BRIDGE_JOINT_COUNT] = {
 
 /* MIT fields are normalized integers on the wire.  These ranges must match
  * the model-specific ranges used by the motor firmware; they are not command
- * safety limits.  COMMAND_EFFORT_LIMIT_NM above remains the independent
- * application-level safety policy. */
+ * safety limits. */
 static const DamiaoLimits motor_limits[MOTOR_BRIDGE_JOINT_COUNT] = {{
     /* joint1: DM4340P */
     .p_min = -12.5f, .p_max = 12.5f,
@@ -189,7 +194,7 @@ static uint16_t validate_command(const MotorBridgeCommand *command)
     }
     for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
         if (command->kp[i] < 0.0f || command->kd[i] < 0.0f ||
-            fabsf(command->effort[i]) > COMMAND_EFFORT_LIMIT_NM) {
+            fabsf(command->effort[i]) > effort_limits_nm[i]) {
             return MOTOR_FAULT_COMMAND_LIMIT;
         }
     }
@@ -1136,6 +1141,23 @@ static void recovery_step(uint32_t now)
     motor_v2_recovery_finish(c, MV2_OK);
 }
 
+static float mit_feedforward(uint32_t i, uint32_t now_ms)
+{
+    /* A watchdog HOLD must never replay a TRACK command. Check freshness at
+     * transmission too, even if the safety task has not yet run this cycle. */
+    if (state.command.mode != state.snapshot.mode || state.communication_loss_latched ||
+        state.snapshot.fault_code != MOTOR_FAULT_NONE ||
+        (uint32_t)(now_ms - state.last_command_ms) > COMMAND_TIMEOUT_MS) {
+        return 0.0f;
+    }
+
+    /* The 12-bit MIT encoder truncates toward negative torque. Reserve one
+     * code at the negative boundary so decoded torque stays inside the cap. */
+    const float step = (motor_limits[i].t_max - motor_limits[i].t_min) / 4095.0f;
+    const float lower = -effort_limits_nm[i] + step;
+    return state.command.effort[i] < lower ? lower : state.command.effort[i];
+}
+
 static void control_step_locked(uint32_t now_ms)
 {
     uint8_t data[DAMIAO_DLC];
@@ -1336,13 +1358,13 @@ static void control_step_locked(uint32_t now_ms)
                 state.hold_position[i] : state.command_v2.position[i],
                 state.command_v2.velocity_limit[i], data);
         } else if (state.snapshot.mode == MOTOR_MODE_HOLD) {
-            damiao_encode_mit_cmd(state.hold_position[i], 0.0f, 0.0f,
+            damiao_encode_mit_cmd(state.hold_position[i], 0.0f, mit_feedforward(i, now_ms),
                                   state.command.kp[i], state.command.kd[i],
                                   &motor_limits[i], data);
         } else {
             damiao_encode_mit_cmd(state.command.position[i],
                                   state.command.velocity[i],
-                                  state.command.effort[i], state.command.kp[i],
+                                  mit_feedforward(i, now_ms), state.command.kp[i],
                                   state.command.kd[i], &motor_limits[i], data);
         }
         if (!send_frame(control_can_id(i), data)) {
