@@ -54,8 +54,15 @@ MotorControlResponse motor_v2_request(MotorControlV2 *s, const MotorControlReque
         r->operation_id == s->last_request.operation_id) {
         if (same_request(r, &s->last_request)) {
             response = s->last_response;
-            if (r->action == 2U && (!s->lease_id || response.lease_id != s->lease_id)) {
-                response.accepted = false; response.error_code = MV2_LEASE;
+            if (r->action == 2U) {
+                /* A duplicate may arrive after expiry but before the next safety tick. */
+                motor_v2_watchdog(s, now);
+                if (!s->lease_has_frame && !disabled_proven) motor_v2_disable(s);
+                if (!s->lease_id || response.lease_id != s->lease_id) {
+                    response.accepted = false;
+                    response.error_code = MV2_LEASE;
+                    response.lease_id = 0;
+                }
             }
             return response;
         }
@@ -157,13 +164,13 @@ MotorControlResponse motor_v2_request(MotorControlV2 *s, const MotorControlReque
 uint16_t motor_v2_command(MotorControlV2 *s, const MotorCommandV2 *c,
     uint16_t fault, bool have_sequence, uint32_t last_sequence, uint32_t now)
 {
+    motor_v2_watchdog(s, now);
     uint16_t error = MV2_OK;
     if (!s->boot_id || c->boot_id != s->boot_id || c->control_epoch != s->control_epoch) error = MV2_IDENTITY;
     else if (s->switching) error = MV2_BUSY;
     else if (fault) error = MV2_FAULT;
     else if (c->control_mode != 2U || c->mode > 1U) error = MV2_MODE;
-    else if (!s->lease_id || c->lease_id != s->lease_id || c->source_id != s->owner_source_id ||
-        (uint32_t)(now - s->last_frame_ms) > (s->lease_has_frame ? 100U : 500U)) error = MV2_LEASE;
+    else if (!s->lease_id || c->lease_id != s->lease_id || c->source_id != s->owner_source_id) error = MV2_LEASE;
     else if (c->active_joint_mask != s->selected_joint_mask) error = MV2_INVALID;
     else if (have_sequence && (int32_t)(c->sequence - last_sequence) <= 0) error = MV2_SEQUENCE;
     else for (uint8_t i = 0; i < MV2_JOINTS; ++i) {
@@ -197,9 +204,10 @@ void motor_v2_recovery_finish(MotorControlV2 *s, uint16_t error)
 void motor_v2_fault(MotorControlV2 *s) { motor_v2_disable(s); }
 void motor_v2_watchdog(MotorControlV2 *s, uint32_t now)
 {
-    if (s->lease_id && (uint32_t)(now - s->last_frame_ms) > (s->lease_has_frame ? 100U : 500U)) {
-        motor_v2_disable(s);
-    }
+    if (!s->lease_id) return;
+    uint32_t since = s->lease_has_frame ? s->last_frame_ms : s->lease_granted_at;
+    uint32_t timeout = s->lease_has_frame ? MV2_FRAME_TIMEOUT_MS : MV2_FIRST_FRAME_TIMEOUT_MS;
+    if ((uint32_t)(now - since) > timeout) motor_v2_disable(s);
 }
 void motor_v2_step(MotorControlV2 *s, bool disabled_proven, uint32_t now,
     MotorRegisterSend send, void *context)

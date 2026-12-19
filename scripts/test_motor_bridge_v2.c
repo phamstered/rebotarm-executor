@@ -73,6 +73,7 @@ static MotorCommandV2 begin_seed(bool hold)
 {
     fixture();
     state.control.control_modes[0]=2;state.control.owner_source_id=5;
+    state.have_disable = true;
     state.control.selected_joint_mask=1;state.control.lease_id=1;
     state.control.last_frame_ms=100;state.snapshot.position[0]=0.125f;
     MotorCommandV2 c={.boot_id=42,.control_epoch=1,.source_id=5,.lease_id=1,
@@ -92,6 +93,73 @@ static void refresh_feedback_times(uint32_t now)
         state.received_feedback_ms[i]=now;state.snapshot.last_feedback_ms[i]=now;
     }
 }
+static MotorCommandV2 acquire_disabled(void)
+{
+    fixture();
+    state.have_disable = true;
+    state.have_command = true;
+    state.last_command_ms = 100;
+    state.snapshot.last_command_sequence = 42;
+    state.control.control_modes[0] = 2;
+    MotorControlRequest r = {.action = 2, .operation_id = 2, .boot_id = 42,
+        .expected_control_epoch = 1, .source_id = 5, .active_joint_mask = 1,
+        .control_mode = 2, .disable_sequence = 42};
+    MotorControlResponse response = motor_bridge_control_request(&r, 100);
+    assert(response.accepted && response.lease_id);
+    MotorCommandV2 c = {.boot_id = 42, .control_epoch = 1, .source_id = 5,
+        .lease_id = response.lease_id, .sequence = 43, .mode = MOTOR_MODE_TRACK,
+        .control_mode = 2, .active_joint_mask = 1};
+    c.velocity_limit[0] = 0.2f;
+    return c;
+}
+
+static void test_idle_grant(void)
+{
+    MotorCommandV2 c = acquire_disabled();
+    for (clock_ms = 150; clock_ms <= 2100; clock_ms += 50) {
+        tx_count = 0;
+        refresh_feedback_times(clock_ms);
+        motor_bridge_control_step(clock_ms);
+        motor_bridge_safety_step(clock_ms);
+        assert(disabled_proven(clock_ms) && !state.communication_loss_latched);
+        assert(state.control.lease_id == c.lease_id && !state.control.lease_has_frame);
+        assert(state.snapshot.last_command_sequence == 42 && !state.seed_waiting);
+        no_enable();
+    }
+    assert(motor_bridge_accept_command_v2(&c, 2100));
+    assert(state.control.lease_has_frame && state.snapshot.last_command_sequence == 43);
+
+    /* A stale unselected drive invalidates the proof before the safety tick. */
+    c = acquire_disabled();
+    refresh_feedback_times(601);
+    state.received_feedback_ms[6] = 500;
+    assert(!motor_bridge_accept_command_v2(&c, 601));
+    assert(!state.control.lease_id && state.control.reject_code == MV2_LEASE);
+    refresh_feedback_times(602);
+    assert(!motor_bridge_accept_command_v2(&c, 602));
+    no_enable();
+
+    c = acquire_disabled();
+    clock_ms = 101;
+    feedback(6, true);
+    motor_bridge_control_step(clock_ms);
+    assert(!state.control.lease_id);
+    no_enable();
+
+    c = acquire_disabled();
+    MotorBridgeCommand stop = disable(43);
+    assert(motor_bridge_accept_command(&stop, 101));
+    c.sequence++;
+    assert(!state.control.lease_id && !motor_bridge_accept_command_v2(&c, 102));
+    no_enable();
+
+    c = acquire_disabled();
+    motor_bridge_safety_step(201);
+    assert(!state.control.lease_id && state.snapshot.fault_code == MOTOR_FAULT_FEEDBACK_TIMEOUT);
+    assert(!motor_bridge_accept_command_v2(&c, 201));
+    no_enable();
+}
+
 static void test_precise_seed_failures(void)
 {
     for(unsigned variant=0;variant<13;++variant) {
@@ -515,6 +583,7 @@ int main(void)
     }
 #endif
 
+    test_idle_grant();
     test_precise_seed_failures();
     test_precise_hold_and_watchdog();
     fixture(); MotorBridgeCommand stop=disable(42);
@@ -583,6 +652,7 @@ int main(void)
     legacy.sequence=46;assert(!motor_bridge_accept_command(&legacy,136));
     fixture();
     state.control.control_modes[0]=2; state.control.owner_source_id=5;
+    state.have_disable = true;
     state.control.selected_joint_mask=1; state.control.lease_id=1; state.control.last_frame_ms=100;
     state.control.position_min[0]=1; state.control.position_max[0]=2;
     state.received_feedback_ms[0]=100; state.snapshot.position[0]=0.5f;
@@ -732,6 +802,9 @@ int main(void)
     stop=disable(7);assert(motor_bridge_accept_command(&stop,100));
     motor_bridge_get_bench_snapshot(&bench_snapshot);
     assert(!bench_snapshot.trace.armed && !bench_snapshot.trace.triggered);
+    /* A new grant requires completion of the preceding STOP and fresh feedback. */
+    state.disable_pending=state.disable_tx_wait=false;
+    state.disable_ms=99;
     state.control.lease_id=7;
     c=(MotorCommandV2){.boot_id=42,.control_epoch=1,.source_id=5,.lease_id=7,
         .sequence=8,.mode=1,.control_mode=2,.active_joint_mask=0x40};
@@ -739,9 +812,6 @@ int main(void)
     assert(!motor_bridge_accept_command_v2(&c,100));
     motor_bridge_get_bench_snapshot(&bench_snapshot);assert(!bench_snapshot.trace.armed);
     c.position[6]=0.5f;assert(motor_bridge_accept_command_v2(&c,100));
-    /* The preflight's pending STOP must complete before the next control step. */
-    state.disable_pending=state.disable_tx_wait=false;
-    state.disable_ms=99; /* fixture models newly received post-stop feedback */
     tx_count=0;motor_bridge_control_step(100);
     precise_reply(6,0.5f,100);motor_bridge_control_step(100);
     MotorBenchStartupPage startup_page;MotorBenchTraceRecord startup_records[8];

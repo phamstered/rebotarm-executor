@@ -266,6 +266,15 @@ static bool disabled_proven(uint32_t now)
     return true;
 }
 
+/* An unused POS_VEL grant is valid only while all seven drives stay disabled.
+ * Recheck at first-frame admission even if the control task has not run yet. */
+static void check_idle_grant(uint32_t now)
+{
+    if (state.control.lease_id && !state.control.lease_has_frame && !disabled_proven(now)) {
+        motor_v2_disable(&state.control);
+    }
+}
+
 /* Faulted drives cannot report DISABLED until cleared. This separate admission
  * proof requires an actual completed STOP, post-stop fresh feedback and no motion.
  * It never substitutes for disabled_proven() on any actuation path. */
@@ -813,6 +822,7 @@ bool motor_bridge_accept_masked_command(const MotorBridgeCommand *command, uint3
 bool motor_bridge_accept_command_v2(const MotorCommandV2 *command, uint32_t now_ms)
 {
     taskENTER_CRITICAL();
+    check_idle_grant(now_ms);
     uint16_t fault = state.communication_loss_latched ? MOTOR_FAULT_COMMAND_LOSS_LATCHED : drive_fault_code();
     if (bench_latched_fault()) fault = bench_latched_fault();
     if (!state.initialized || state.zero_snapshot.busy) fault = MOTOR_FAULT_INIT;
@@ -1179,6 +1189,7 @@ static void control_step_locked(uint32_t now_ms)
     bool bench_was_active = state.snapshot.mode != MOTOR_MODE_DISABLE;
 #endif
     consume_feedback(now_ms);
+    check_idle_grant(now_ms);
 #if MOTOR_BENCH_JOINT7_POSVEL
     if (enforce_joint7_bench_feedback(now_ms, bench_was_active)) return;
     if ((state.disable_pending || state.disable_tx_wait) && motor_bench_profile.status.busy) {

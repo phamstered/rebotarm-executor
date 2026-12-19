@@ -278,6 +278,7 @@ static MotorCommandV2 seed_with_synchronized_poll_collision(void)
     state.control.owner_source_id = 5;
     state.control.selected_joint_mask = 0x40;
     state.control.lease_id = 1;
+    state.have_disable = true;
     state.control.last_frame_ms = 148;
     state.disable_ms = 99;
     for (unsigned i = 0; i < 7; ++i) {

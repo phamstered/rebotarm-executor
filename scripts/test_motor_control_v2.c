@@ -52,6 +52,63 @@ static uint32_t complete_config(MotorControlV2 *s, uint32_t now)
     }
     assert(s->operation_state==MV2_SUCCESS); return now;
 }
+static void test_first_frame(uint32_t start)
+{
+    MotorControlV2 s = fixture();
+    s.pos_vel_supported_mask = 1;
+    s.control_modes[0] = 2;
+    MotorControlRequest r = request(&s, 2, 1, 1);
+    assert(motor_v2_request(&s, &r, true, 0, 42, start).accepted);
+    MotorCommandV2 c = command(&s, 43);
+    MotorControlV2 granted = s;
+
+    /* Both TRACK and HOLD immediately switch to the running 100 ms deadline. */
+    const uint32_t delays[] = {499, 501, 2000};
+    for (unsigned i = 0; i < sizeof(delays) / sizeof(delays[0]); ++i) {
+        s = granted;
+        uint32_t at = start + delays[i];
+        motor_v2_watchdog(&s, at);
+        assert(s.lease_id && !s.lease_has_frame);
+        if (i == 1) { c.mode = 0; c.position[0] = 0; }
+        else { c.mode = 1; c.position[0] = 0.5f; }
+        assert(motor_v2_command(&s, &c, 0, true, 42, at) == MV2_OK);
+        assert(s.lease_has_frame);
+        motor_v2_watchdog(&s, at + 100);
+        assert(s.lease_id);
+        MotorControlV2 active = s;
+        MotorCommandV2 followup = c;
+        ++followup.sequence;
+        assert(motor_v2_command(&active, &followup, 0, true, 43, at + 100) == MV2_OK);
+        active = s;
+        assert(motor_v2_command(&active, &followup, 0, true, 43, at + 101) == MV2_LEASE);
+        assert(!active.lease_id);
+        motor_v2_watchdog(&s, at + 101);
+        assert(!s.lease_id);
+    }
+
+    /* An invalid first frame and a same-request replay do not refresh the grant. */
+    s = granted;
+    c.position[0] = 3;
+    assert(motor_v2_command(&s, &c, 0, true, 42, start + 1800) == MV2_LIMITS);
+    assert(!s.lease_has_frame);
+    assert(motor_v2_request(&s, &r, true, 0, 42, start + 1999).lease_id == granted.lease_id);
+    c.position[0] = 0.5f;
+    assert(motor_v2_command(&s, &c, 0, true, 42, start + 2001) == MV2_LEASE);
+    assert(!s.lease_id && s.reject_code == MV2_LEASE && s.rejected_sequence == 43);
+
+    /* Neither a cached ACQUIRE nor a late command may beat the safety task. */
+    s = granted;
+    MotorControlResponse replay = motor_v2_request(&s, &r, true, 0, 42, start + 2001);
+    assert(!replay.accepted && replay.error_code == MV2_LEASE && !replay.lease_id);
+    s = granted;
+    replay = motor_v2_request(&s, &r, false, 0, 42, start + 500);
+    assert(!replay.accepted && replay.error_code == MV2_LEASE && !s.lease_id);
+    s = granted;
+    motor_v2_watchdog(&s, start + 2001);
+    assert(!s.lease_id && !motor_v2_request(&s, &r, true, 0, 42, start + 2001).accepted);
+    assert(motor_v2_command(&s, &c, 0, true, 42, start + 2001) == MV2_LEASE);
+}
+
 int main(void)
 {
     MotorControlV2 s=fixture(); assert(motor_v2_mit_allowed(&s));
@@ -150,18 +207,8 @@ int main(void)
     unsigned writes_before=writes;
     motor_v2_step(&s,true,102,send_reg,0);
     assert(s.operation_state==MV2_FAILURE && s.error_code==MV2_TIMEOUT && writes==writes_before);
-    /* Only an unused, disabled grant gets a 500 ms handshake window. */
-    s=fixture(); s.pos_vel_supported_mask=1; s.control_modes[0]=2;
-    r=request(&s,2,1,1); assert(motor_v2_request(&s,&r,true,0,42,0).accepted);
-    motor_v2_watchdog(&s,499); assert(s.lease_id && !s.lease_has_frame);
-    c=command(&s,43); assert(motor_v2_command(&s,&c,0,true,42,499)==0);
-    assert(s.lease_has_frame); motor_v2_watchdog(&s,599); assert(s.lease_id);
-    motor_v2_watchdog(&s,600); assert(!s.lease_id);
-    s=fixture(); s.pos_vel_supported_mask=1; s.control_modes[0]=2;
-    r=request(&s,2,1,1); assert(motor_v2_request(&s,&r,true,0,42,0).accepted);
-    c=command(&s,43); assert(motor_v2_command(&s,&c,0,true,42,501)==MV2_LEASE);
-    motor_v2_watchdog(&s,501); assert(!s.lease_id);
-    assert(!motor_v2_request(&s,&r,true,0,42,501).accepted);
+    test_first_frame(0);
+    test_first_frame(UINT32_MAX - 900U);
     s=fixture(); s.boot_id=0; r=request(&s,1,1,1);
     assert(motor_v2_request(&s,&r,true,0,42,0).error_code==MV2_IDENTITY);
     puts("motor control V2 tests passed");

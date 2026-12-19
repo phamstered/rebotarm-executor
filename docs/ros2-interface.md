@@ -454,12 +454,20 @@ never recreates an expired lease.
    disabled, revokes the lease, and reports a terminal state. Partial success is
    visible per axis; it must not be interpreted as a complete switch.
 5. ACQUIRE (action 2) requires the same fresh disabled proof, verified POS_VEL on
-   the selected supported axes and no faults. It grants a new lease. While outputs
-   remain DISABLE, the first accepted V2 frame must arrive within
-   500 ms of the grant. After that first frame, each accepted frame must arrive
-   within 100 ms of the previous one (including HOLD). The longer first-frame
-   window only accommodates service/status/desktop handshake; it does not send
-   targets or enable drives, and DISABLE still revokes it immediately. RELEASE (action 3) requires disabled proof and verified MIT on **all**
+   the selected supported axes and no faults. A new lease waits up to **2000 ms**
+   from the MCU grant time for the first valid V2 frame. The control task and
+   first-frame admission recheck the seven-axis disabled proof. Losing that
+   proof revokes the unused lease. The wait never enables drives or sends
+   targets. Invalid frames and duplicate requests cannot extend the deadline.
+   At 2000 ms a valid frame is still admissible. After 2000 ms even a delayed
+   ACQUIRE replay or command arriving before the next watchdog tick cannot
+   revive the grant. Check the current `lease_id` in addition to the operation
+   result. An expired idle grant clears the lease without fault 11.
+   Older firmware uses a 500 ms first-frame window with the same protocol
+   version. Hosts should be ready to stream as soon as they acquire a lease.
+   After the first accepted frame (HOLD or TRACK), every subsequent frame must
+   be accepted within **100 ms** of its predecessor. DISABLE still revokes the
+   lease immediately. RELEASE (action 3) requires disabled proof and verified MIT on **all**
    axes; it clears ownership so legacy controllers can resume. CANCEL (action 4)
    revokes the lease, cancels configuration and requests DISABLE. Any V1 DISABLE
    also cancels an in-flight configuration. Fault 11 is never cleared by these
