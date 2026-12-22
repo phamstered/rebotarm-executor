@@ -1209,6 +1209,9 @@ static void control_step_locked(uint32_t now_ms)
         if (!state.motor_enabled[i] &&
             (uint32_t)(now_ms - state.last_feedback_request_ms[i]) >=
                 DISABLED_FEEDBACK_REQUEST_MS) {
+            /* Retry unsent polls next tick. Never advance their freshness
+             * clock or skip the enable/feedback deadlines on a full FIFO. */
+            if (fdcan1_tx_free() == 0U) break;
             damiao_encode_feedback_request_cmd(motor_ids[i], data);
             if (!send_frame(damiao_get_register_can_id(), data)) {
                 state.snapshot.fault_code = MOTOR_FAULT_CAN_TX;
@@ -1288,6 +1291,8 @@ static void control_step_locked(uint32_t now_ms)
 
     uint32_t selected = state.using_v2 ? state.command_v2.active_joint_mask : state.mit_joint_mask;
     bool all_enabled = true;
+    uint32_t enable_due = 0U;
+    uint32_t enable_count = 0U;
     for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
         if (!(selected & (1U << i))) {
             if (state.motor_enabled[i]) {
@@ -1324,30 +1329,8 @@ static void control_step_locked(uint32_t now_ms)
                     (uint32_t)(now_ms - state.received_feedback_ms[i]) > FEEDBACK_TIMEOUT_MS)) {
                     (void)precise_seed_fail(MOTOR_FAULT_FEEDBACK_TIMEOUT); return;
                 }
-                /* Seven synchronized disabled feedback requests can occupy
-                 * seven of the eight hardware slots in this same cycle. Keep
-                 * preload+FC together; defer without a send or wait until two
-                 * slots are free. Seed age, lease and STOP gates still apply. */
-                if (state.using_v2 && fdcan1_tx_free() < 2U) return;
-                /* Load a fresh precise hold seed before FC; explicit TRACK
-                 * targets begin only after all enable feedback is observed. */
-                if (state.using_v2) {
-                    damiao_encode_pos_vel_cmd(state.seed_position[i],
-                        state.command_v2.velocity_limit[i], data);
-                    if (!send_frame(control_can_id(i), data)) {
-                        state.snapshot.fault_code = MOTOR_FAULT_CAN_TX;
-                        set_mode(MOTOR_MODE_DISABLE); send_disable(); return;
-                    }
-                }
-                damiao_encode_enable_cmd(data);
-                if (!send_frame(control_can_id(i), data)) {
-                    state.snapshot.fault_code = MOTOR_FAULT_CAN_TX;
-                    set_mode(MOTOR_MODE_DISABLE);
-                    send_disable();
-                    return;
-                }
-                state.last_enable_ms[i] = now_ms;
-                if (state.using_v2) state.seed_enable_sent |= 1U << i;
+                enable_due |= 1U << i;
+                ++enable_count;
             }
         } else {
             if (state.using_v2 && !(state.seed_enable_sent & (1U << i))) {
@@ -1358,6 +1341,45 @@ static void control_step_locked(uint32_t now_ms)
         }
     }
     if (!all_enabled) {
+        /* The seven disabled-axis polls can leave just one of eight slots.
+         * Admit a whole MIT batch or none. Recompute it after STOP, feedback
+         * and timeout checks every tick, without saving deferred commands. */
+        if (!enable_due) return;
+        if (!state.using_v2) {
+            /* Rejected traffic (e.g. a duplicate sequence) does not replace
+             * the admitted command. Check latches, not that diagnostic. */
+            if (state.communication_loss_latched || state.drive_fault_latched ||
+                (uint32_t)(now_ms - state.last_command_ms) > COMMAND_TIMEOUT_MS ||
+                fdcan1_tx_free() < enable_count) return;
+            /* A queued reply may have been decoded this tick but received
+             * before the freshness window. Check the whole selection first. */
+            for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; ++i) {
+                if ((selected & (1U << i)) &&
+                    (uint32_t)(now_ms - state.received_feedback_ms[i]) > FEEDBACK_TIMEOUT_MS) return;
+            }
+        }
+        for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; ++i) {
+            if (!(enable_due & (1U << i))) continue;
+            if (state.using_v2) {
+                /* Keep each POS_VEL precise hold preload and FC together. */
+                if (fdcan1_tx_free() < 2U) return;
+                damiao_encode_pos_vel_cmd(state.seed_position[i],
+                    state.command_v2.velocity_limit[i], data);
+                if (!send_frame(control_can_id(i), data)) {
+                    state.snapshot.fault_code = MOTOR_FAULT_CAN_TX;
+                    set_mode(MOTOR_MODE_DISABLE); send_disable(); return;
+                }
+            }
+            damiao_encode_enable_cmd(data);
+            if (!send_frame(control_can_id(i), data)) {
+                state.snapshot.fault_code = MOTOR_FAULT_CAN_TX;
+                set_mode(MOTOR_MODE_DISABLE);
+                send_disable();
+                return;
+            }
+            state.last_enable_ms[i] = now_ms;
+            if (state.using_v2) state.seed_enable_sent |= 1U << i;
+        }
         return;
     }
 

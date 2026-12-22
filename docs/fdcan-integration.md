@@ -9,6 +9,10 @@ FD + BRS 迁移笔记；其中的 5 Mbit/s 数据段和 `StartCanDemoTask` 与�
 （演示任务已在 `freertos.c` 里注释掉）。
 :::
 
+现行 FDCAN1 共有 8 个发送槽。七轴 MIT 重新使能时，若本周期的反馈轮询占用了
+所需空间，控制任务会等到后续周期重新检查所有使能条件。详见
+[使能排队和超时](./ros2-interface#can-控制周期与总线负载)。
+
 ## 概述
 
 将 dm-mc02 项目的 FDCAN 实现迁移到 rebotarm_executor，配置 FDCAN1 为 CAN FD + BRS 模式，实现周期性 CAN 数据发送。

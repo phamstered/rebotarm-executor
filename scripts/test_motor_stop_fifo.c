@@ -20,7 +20,7 @@ static bool is_stop(const BspFdcanFrame *frame)
     return frame->data[7] == 0xfd;
 }
 
-static void push_feedback(unsigned axis, uint32_t received_ms)
+static BspFdcanFrame *push_feedback(unsigned axis, uint32_t received_ms)
 {
     assert(rx_count < HISTORY_CAPACITY);
     BspFdcanFrame *frame = &rx_queue[(rx_head + rx_count++) % HISTORY_CAPACITY];
@@ -31,6 +31,7 @@ static void push_feedback(unsigned axis, uint32_t received_ms)
     frame->data[1] = 0x80;
     frame->data[3] = 0x80;
     frame->data[4] = 0x08;
+    return frame;
 }
 
 static void drain(unsigned count)
@@ -270,6 +271,222 @@ static void test_unselected_enabled_axis_stops_with_backpressure(void)
     assert(full_send_attempts == 0 && state.snapshot.fault_code == MOTOR_FAULT_NONE);
 }
 
+static void mit_with_synchronized_poll_collision(uint32_t mask, bool masked)
+{
+    fixture();
+    state.control.verified_joint_mask = MV2_ALL;
+    for (unsigned i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i) {
+        state.control.control_modes[i] = DAMIAO_MODE_MIT;
+        state.last_feedback_request_ms[i] = clock_ms;
+    }
+    /* First HOLD after the previous session's confirmed STOP. Seven disabled
+     * drives are due for feedback in this same 4 ms control cycle. */
+    state.have_disable = state.have_command = true;
+    state.disable_ms = clock_ms - 1;
+    state.snapshot.last_command_sequence = 774841;
+    clock_ms += 52;
+    assert(disabled_proven(clock_ms));
+    MotorBridgeCommand command = {.sequence = state.snapshot.last_command_sequence + 1,
+                                  .mode = MOTOR_MODE_HOLD};
+    if (masked) {
+        assert(motor_bridge_accept_masked_command(&command, mask, clock_ms));
+    } else {
+        assert(mask == MV2_ALL && motor_bridge_accept_command(&command, clock_ms));
+    }
+    motor_bridge_control_step(clock_ms);
+    assert(state.snapshot.fault_code == MOTOR_FAULT_NONE && full_send_attempts == 0);
+    assert(state.snapshot.mode == MOTOR_MODE_HOLD && accepted_count == 7);
+    assert(fdcan1_tx_free() == 1);
+    for (unsigned i = 0; i < accepted_count; ++i) {
+        assert(accepted[i].id == damiao_get_register_can_id());
+        assert(accepted[i].data[2] == DAMIAO_REG_FEEDBACK_REQ);
+    }
+}
+
+static void test_mit_enable_fifo_reservation(void)
+{
+    mit_with_synchronized_poll_collision(MV2_ALL, true);
+    drain(5); /* Six free slots still cannot hold all seven FCs. */
+    clock_ms += 4;
+    motor_bridge_control_step(clock_ms);
+    assert(accepted_count == 7 && full_send_attempts == 0);
+    drain(1);
+    clock_ms += 4;
+    motor_bridge_control_step(clock_ms);
+    assert(accepted_count == 14 && full_send_attempts == 0);
+    for (unsigned i = 0; i < 7; ++i) {
+        assert(accepted[7 + i].id == motor_ids[i] && accepted[7 + i].data[7] == 0xfc);
+    }
+    drain(TX_CAPACITY);
+    for (unsigned i = 0; i < 6; ++i) {
+        push_feedback(i, clock_ms + 1)->data[0] |= DAMIAO_STATUS_ENABLED << 4;
+    }
+    clock_ms += 4;
+    motor_bridge_control_step(clock_ms);
+    assert(accepted_count == 14); /* No target frames before all seven acknowledge. */
+    push_feedback(6, clock_ms + 1)->data[0] |= DAMIAO_STATUS_ENABLED << 4;
+    clock_ms += 4;
+    motor_bridge_control_step(clock_ms);
+    assert(accepted_count == 21 && state.snapshot.fault_code == MOTOR_FAULT_NONE);
+    for (unsigned i = 0; i < 7; ++i) {
+        assert(accepted[14 + i].id == motor_ids[i] && accepted[14 + i].data[7] != 0xfc);
+        assert(!is_stop(&accepted[14 + i]));
+    }
+
+    /* A partial selection only needs slots for its two FCs. */
+    mit_with_synchronized_poll_collision(0x41, true);
+    drain(1);
+    clock_ms += 4;
+    motor_bridge_control_step(clock_ms);
+    assert(accepted_count == 9 && tx_count == TX_CAPACITY && full_send_attempts == 0);
+    assert(accepted[7].id == 1 && accepted[7].data[7] == 0xfc);
+    assert(accepted[8].id == 7 && accepted[8].data[7] == 0xfc);
+    drain(TX_CAPACITY);
+    /* Only joint1 acknowledges. Retry joint7 at 20 ms, never joint1. */
+    push_feedback(0, clock_ms + 1)->data[0] |= DAMIAO_STATUS_ENABLED << 4;
+    clock_ms += 16;
+    motor_bridge_control_step(clock_ms);
+    assert(accepted_count == 9 && state.motor_enabled[0]);
+    clock_ms += 4;
+    motor_bridge_control_step(clock_ms);
+    assert(accepted_count == 10 && accepted[9].id == 7 && accepted[9].data[7] == 0xfc);
+    assert(state.snapshot.fault_code == MOTOR_FAULT_NONE && full_send_attempts == 0);
+}
+
+static void test_mit_deferred_command_age(void)
+{
+    /* At 101 ms even fresh motor feedback and seven available slots cannot
+     * revive a stale HOLD. At exactly 100 ms the command is still valid. */
+    for (unsigned age = 100; age <= 101; ++age) {
+        mit_with_synchronized_poll_collision(MV2_ALL, true);
+        uint32_t start = clock_ms;
+        drain(TX_CAPACITY);
+        clock_ms += 52;
+        for (unsigned i = 0; i < 7; ++i) push_feedback(i, clock_ms);
+        motor_bridge_control_step(clock_ms);
+        assert(accepted_count == 14 && fdcan1_tx_free() == 1);
+        drain(6);
+        clock_ms = start + age;
+        for (unsigned i = 0; i < 7; ++i) push_feedback(i, clock_ms);
+        motor_bridge_control_step(clock_ms);
+        assert(accepted_count == (age == 100 ? 21U : 14U));
+        assert(full_send_attempts == 0 && state.snapshot.fault_code == MOTOR_FAULT_NONE);
+        for (unsigned i = 14; i < accepted_count; ++i) assert(accepted[i].data[7] == 0xfc);
+    }
+}
+
+static void test_mit_full_fifo_defers_unsent_polls(void)
+{
+    mit_with_synchronized_poll_collision(MV2_ALL, true);
+    uint32_t start = clock_ms;
+    /* One additional in-flight frame leaves no room at the next poll. */
+    assert(send_frame(accepted[0].id, accepted[0].data) && fdcan1_tx_free() == 0);
+    clock_ms += 52;
+    for (unsigned i = 0; i < 7; ++i) push_feedback(i, clock_ms);
+    motor_bridge_control_step(clock_ms);
+    assert(accepted_count == 8 && full_send_attempts == 0);
+    for (unsigned i = 0; i < 7; ++i) assert(state.last_feedback_request_ms[i] == start);
+    drain(3);
+    clock_ms += 4;
+    motor_bridge_control_step(clock_ms);
+    assert(accepted_count == 11 && fdcan1_tx_free() == 0);
+    for (unsigned i = 0; i < 7; ++i) {
+        assert(state.last_feedback_request_ms[i] == (i < 3 ? clock_ms : start));
+    }
+    drain(TX_CAPACITY);
+    clock_ms += 4;
+    motor_bridge_control_step(clock_ms);
+    assert(accepted_count == 15 && fdcan1_tx_free() == 4);
+    for (unsigned i = 0; i < 7; ++i) {
+        assert(accepted[8 + i].id == damiao_get_register_can_id());
+        assert(accepted[8 + i].data[0] == motor_ids[i]);
+        assert(accepted[8 + i].data[2] == DAMIAO_REG_FEEDBACK_REQ);
+        assert(state.last_feedback_request_ms[i] == (i < 3 ? clock_ms - 4 : clock_ms));
+        assert(state.enable_pending[i] && state.enable_started_ms[i] == start);
+    }
+    assert(state.snapshot.fault_code == MOTOR_FAULT_NONE && full_send_attempts == 0);
+}
+
+static void test_mit_deferred_enable_timeout(void)
+{
+    mit_with_synchronized_poll_collision(MV2_ALL, true);
+    /* Inject fresh commands and feedback. Six drained slots at 52 ms let
+     * the next poll batch fill the FIFO. At 104 ms no poll fits, yet the
+     * enable deadline must still be checked on every subsequent tick. */
+    for (unsigned i = 0; i < 7; ++i) push_feedback(i, clock_ms);
+    for (unsigned elapsed = 4; elapsed <= 152; elapsed += 4) {
+        clock_ms += 4;
+        if (elapsed % 52 == 0) {
+            if (elapsed == 52) drain(6);
+            for (unsigned i = 0; i < 7; ++i) push_feedback(i, clock_ms);
+            MotorBridgeCommand command = state.command;
+            command.sequence++;
+            assert(motor_bridge_accept_masked_command(&command, MV2_ALL, clock_ms));
+        }
+        motor_bridge_safety_step(clock_ms);
+        motor_bridge_control_step(clock_ms);
+        if (elapsed >= 52) assert(fdcan1_tx_free() == 0);
+        if (elapsed < 150) assert(state.snapshot.fault_code == MOTOR_FAULT_NONE);
+    }
+    assert(state.snapshot.fault_code == MOTOR_FAULT_ENABLE_TIMEOUT);
+    assert(state.snapshot.mode == MOTOR_MODE_DISABLE && full_send_attempts == 0);
+    for (unsigned i = 0; i < accepted_count; ++i) assert(accepted[i].data[7] != 0xfc);
+}
+
+static void test_mit_deferred_enable_stop_and_hard_error(void)
+{
+    /* Control runs first. A queued joint7 reply decoded now is 101 ms old
+     * on the wire. Even joint1 must not get an FC or a target. */
+    mit_with_synchronized_poll_collision(MV2_ALL, true);
+    drain(TX_CAPACITY);
+    clock_ms += 49;
+    push_feedback(6, clock_ms - 101);
+    for (unsigned i = 0; i < 6; ++i) push_feedback(i, clock_ms);
+    motor_bridge_control_step(clock_ms);
+    for (unsigned i = 7; i < accepted_count; ++i) assert(is_stop(&accepted[i]));
+
+    /* The safety task invalidates the old feedback before the FIFO drains. */
+    mit_with_synchronized_poll_collision(MV2_ALL, true);
+    clock_ms += 52;
+    motor_bridge_safety_step(clock_ms);
+    assert(state.snapshot.fault_code == MOTOR_FAULT_FEEDBACK_TIMEOUT);
+    drain(TX_CAPACITY);
+    motor_bridge_control_step(clock_ms);
+    assert(accepted_count == 14 && state.snapshot.mode == MOTOR_MODE_DISABLE);
+    for (unsigned i = 7; i < 14; ++i) assert(is_stop(&accepted[i]));
+
+    mit_with_synchronized_poll_collision(0x41, true);
+    MotorBridgeCommand stop = disable(state.snapshot.last_command_sequence + 1);
+    assert(motor_bridge_accept_command(&stop, ++clock_ms));
+    motor_bridge_control_step(clock_ms);
+    assert(state.disable_pending && tx_count == TX_CAPACITY && is_stop(&accepted[7]));
+    drain(TX_CAPACITY);
+    clock_ms += 4;
+    motor_bridge_control_step(clock_ms);
+    assert(accepted_count == 14 && state.disable_tx_wait);
+    for (unsigned i = 7; i < 14; ++i) assert(is_stop(&accepted[i]));
+    drain(TX_CAPACITY);
+    clock_ms += 4;
+    motor_bridge_control_step(clock_ms);
+    assert(stop_transmitted == 7 && state.snapshot.mode == MOTOR_MODE_DISABLE);
+    assert(state.snapshot.fault_code == MOTOR_FAULT_NONE && full_send_attempts == 0);
+    for (unsigned i = 0; i < accepted_count; ++i) assert(accepted[i].data[7] != 0xfc);
+
+    /* An enqueue error despite available space remains a real CAN fault. */
+    mit_with_synchronized_poll_collision(MV2_ALL, false);
+    drain(TX_CAPACITY);
+    fail_send = true;
+    clock_ms += 4;
+    motor_bridge_control_step(clock_ms);
+    assert(state.snapshot.fault_code == MOTOR_FAULT_CAN_TX);
+    assert(state.snapshot.mode == MOTOR_MODE_DISABLE && state.disable_pending);
+    fail_send = false;
+    clock_ms += 4;
+    motor_bridge_control_step(clock_ms);
+    assert(accepted_count == 14 && state.disable_tx_wait && full_send_attempts == 0);
+    for (unsigned i = 7; i < 14; ++i) assert(is_stop(&accepted[i]));
+}
+
 static MotorCommandV2 seed_with_synchronized_poll_collision(void)
 {
     fixture();
@@ -428,10 +645,15 @@ int main(void)
     test_hard_error_keeps_stop_pending();
     test_new_unknown_mode_adds_stop_channel();
     test_unselected_enabled_axis_stops_with_backpressure();
+    test_mit_enable_fifo_reservation();
+    test_mit_deferred_command_age();
+    test_mit_full_fifo_defers_unsent_polls();
+    test_mit_deferred_enable_timeout();
+    test_mit_deferred_enable_stop_and_hard_error();
     test_precise_enable_fifo_reservation();
     test_startup_wait_is_bounded();
     test_real_boot_orders_stop_before_feedback();
     test_failed_boot_still_completes_stop_at_runtime();
-    puts("eight-slot motor STOP FIFO tests passed");
+    puts("eight-slot motor STOP and enable FIFO tests passed");
     return 0;
 }
