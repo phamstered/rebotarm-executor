@@ -97,6 +97,8 @@ MIT 仅使用模式匹配、无故障且 MCU 接收时间距今不超过 100 ms 
 使能时，每周期依次发送 7 帧控制命令，即 1750 条控制帧/s。RX 通知独立唤醒控制任务，
 每批最多消费 15 帧，不提前发布周期目标或使能。正常反馈的新鲜度从中断接收时刻算起，
 启动和零点维护后的禁用轮询仍有原有的刷新窗口。STOP 可提前唤醒并优先占用可用槽。
+运行时 STOP 遇到满队列或等最后一批发完时，FDCAN1 发送 FIFO 空事件也会唤醒控制任务。
+事件只触发复查和后续停机处理，常规反馈查询、使能和运动目标仍在控制截止时处理。
 任务初始化后建立绝对周期基准，零点操作结束后重建，超期跳到下一个未来截止时刻，不补发旧目标。
 FDCAN1 使用经典 CAN、11 位标准 ID、8-byte 数据和 1 Mbit/s 仲裁
 速率，不使用 CAN FD/BRS。第一条机械臂的七轴共用 FDCAN1，FDCAN2 保留给第二条机械臂。
@@ -460,8 +462,10 @@ never recreates an expired lease.
    finite DISABLED feedback to be received strictly after its CAN DISABLE frames
    finish transmitting, with age at most 100 ms. `disabled_verified` publishes
    this proof: enqueueing stop frames, a zero enabled mask, and a newer status
-   stamp alone do not prove a stop. The control task polls TX FIFO completion
-   without blocking, then requests feedback; RX timestamps originate in the
+   stamp alone do not prove a stop. A one-shot FDCAN1 TX FIFO empty event can
+   wake the task during a runtime stop. On every wake or control deadline the
+   task checks for all slots free and TXBRP zero. The next eligible control
+   deadline requests feedback. RX timestamps originate in the
    FDCAN interrupt, so previously queued feedback cannot fabricate freshness. The local act of sending CAN DISABLE does **not** set the
    reported enabled mask to zero. Every explicit DISABLE sends stop to all seven
    drives even if the previous feedback still said disabled while enable was

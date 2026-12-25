@@ -516,7 +516,7 @@ static void request_disable(void)
     }
 }
 
-static bool send_disable(void)
+static bool queue_disable_batch(bool runtime)
 {
     if (!state.disable_pending) return true;
     uint8_t data[DAMIAO_DLC];
@@ -525,7 +525,12 @@ static bool send_disable(void)
         uint32_t mask = 1U << bit;
         if (!(state.disable_remaining_mask & mask)) continue;
         /* A full FIFO is backpressure, not a failed CAN transmission. */
-        if (fdcan1_tx_free() == 0U) return false;
+        if (fdcan1_tx_free() == 0U) {
+            /* A slot may reopen before the task finishes processing RX.
+             * Arm at the observed stall, never on a failed HAL write. */
+            if (runtime) fdcan1_watch_stop_drain(true);
+            return false;
+        }
         uint32_t axis = bit % MOTOR_BRIDGE_JOINT_COUNT;
         uint16_t can_id = bit < MOTOR_BRIDGE_JOINT_COUNT ?
             damiao_get_mit_can_id(motor_ids[axis]) : damiao_get_pos_vel_can_id(motor_ids[axis]);
@@ -537,7 +542,13 @@ static bool send_disable(void)
     }
     state.disable_pending = false;
     state.disable_tx_wait = true;
+    if (runtime) fdcan1_watch_stop_drain(true);
     return true;
+}
+
+static bool send_disable(void)
+{
+    return queue_disable_batch(true);
 }
 
 static bool initialize_disabled_outputs(uint32_t timeout_ms)
@@ -547,7 +558,7 @@ static bool initialize_disabled_outputs(uint32_t timeout_ms)
     uint32_t start = HAL_GetTick();
     request_disable();
     while (state.disable_pending || state.disable_tx_wait) {
-        if (state.disable_pending) (void)send_disable();
+        if (state.disable_pending) (void)queue_disable_batch(false);
         if (state.snapshot.fault_code == MOTOR_FAULT_CAN_TX) return false;
         if (!state.disable_pending && fdcan1_tx_empty()) {
             state.disable_tx_wait = false;
@@ -813,7 +824,7 @@ void motor_bridge_init(void)
                 DAMIAO_ERR_OK) {
             state.snapshot.fault_code = MOTOR_FAULT_INIT;
             request_disable();
-            (void)send_disable();
+            (void)queue_disable_batch(false);
             return;
         }
         state.control.control_modes[i] = 1U;
@@ -1327,9 +1338,13 @@ static void service_stop(uint32_t now_ms)
     MT_END(MT_MASKED, masked_start);
     taskEXIT_CRITICAL();
     if (drained) {
+        fdcan1_watch_stop_drain(false);
         motor_timing_drained(state.snapshot.last_command_sequence);
         for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i)
             state.last_feedback_request_ms[i] = now_ms - DISABLED_FEEDBACK_REQUEST_MS;
+    } else {
+        /* A stale hint is harmless. Continue waiting for real completion. */
+        fdcan1_watch_stop_drain(true);
     }
 }
 

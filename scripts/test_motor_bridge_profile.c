@@ -12,6 +12,7 @@ static bool stuck_tx, fail_feedback;
 uint32_t HAL_GetTick(void) { return clock_ms; }
 uint32_t fdcan1_tx_free(void) { return stuck_tx ? 0U : 8U; }
 bool fdcan1_tx_empty(void) { return !stuck_tx; }
+void fdcan1_watch_stop_drain(bool wait) { (void)wait; }
 
 static void push(uint16_t id, const uint8_t data[8])
 {

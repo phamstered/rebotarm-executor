@@ -110,7 +110,8 @@ awk -F, '$4=="usb_tx_queue"{print $6,$7+0}' events.csv | /tmp/usb-tx-test --repl
 ### 2. P2 反馈与停机
 
 - [原始实现](https://github.com/phamstered/rebotarm-executor/blob/72a1814/User/bsp_fdcan.c#L240-L286)每次中断只取一帧。当前 FDCAN1 按入口水位最多搬运 8 帧，软件环可用 15 帧。中断合并通知，记录 FIFO 丢失标志、环溢出和峰值。短帧和无关 ID 不阻断后续有效回复。详见 [FDCAN 集成](./fdcan-integration)。
-- 电机任务等待 RX、STOP 或下个控制截止时间。每次最多消费 15 帧，普通事件不推进使能、寄存器轮询或目标发送。异常反馈可触发 STOP。同一毫秒超过 12 次事件唤醒时优先处理待发 STOP，然后让出一个 tick，累计 `motor_event_throttles`。维护仍由相同任务独占队列。
+- 电机任务等待 RX、STOP、[停机发送 FIFO 排空提示](./fdcan-integration#fdcan1-停机排空)或下个控制截止时间。每次最多消费 15 帧，普通事件不推进使能、寄存器轮询或目标发送。异常反馈可触发 STOP。同一毫秒超过 12 次事件唤醒时优先处理待发 STOP，然后让出一个 tick，累计 `motor_event_throttles`。维护仍由相同任务独占队列。
+- `scripts/test_motor_stop_fifo.c` 模拟无 RX、每帧固定 125 µs、调度开销为零，扫描下一截止时刻相距 1～4000 µs 的每个相位。以任务观察到发送排空为终点，7 帧最坏时间从仅靠期限的 4874 µs 降到 875 µs，14 帧从 8749 µs 降到 1750 µs。该模型只隔离软件等待。实机须分别验证 `stop_wait`、线上传输和七轴停机证明，禁止用模型数值推算停止距离。
 - [基线反馈](https://github.com/phamstered/rebotarm-executor/blob/72a1814/User/motor_bridge.c#L1031-L1088)对普通安全超时使用处理时间。当前收到的正常反馈按 ISR 搬运时间更新 `last_feedback_ms` 和 `received_feedback_ms`，积压旧包不能刷新看门狗。启动和零点维护后的禁用轮询宽限只影响前者，原始接收时刻仍用于停机和使能核验。
 
 ### 3. P2 临界区与发送次序
