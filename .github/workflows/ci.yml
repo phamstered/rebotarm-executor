@@ -47,6 +47,11 @@ jobs:
           python3 scripts/test_motor_timing.py
           python3 scripts/test_session_load_metrics.py
 
+      - name: Event-driven USB RX and executor deadlines
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -Iscripts/host_stubs -IUser -ICore/Inc -IUSB_DEVICE/App scripts/test_usb_rx.c -o /tmp/usb-rx-test
+          /tmp/usb-rx-test
+
       - name: Clock mapping host tests
         run: |
           cc -std=c11 -Wall -Wextra -Werror -ICore/Inc scripts/test_clock_sync.c -o /tmp/clock-sync-test

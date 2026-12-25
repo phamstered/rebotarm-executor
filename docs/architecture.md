@@ -45,7 +45,7 @@ CubeMX 生成文件中的手工修改必须落在 `/* USER CODE BEGIN ... */` �
 | `motorControl` | Realtime | 初始化后以 4 ms 为周期处理反馈和控制，零点维护走单独路径 |
 | `safety` | High | 每 10 ms 检查反馈、租约和命令超时 |
 | `usbTx` | AboveNormal | 等待发送队列和 USB 完成通知 |
-| `microros` | Normal | 同一任务执行订阅、服务、4 ms 发布定时器、探测、校时和会话重建 |
+| `microros` | Normal | RX 事件或最近截止时间唤醒，同一任务执行订阅、服务、4 ms 发布定时器、探测、校时和会话重建 |
 
 ## 外设引脚（文档记载）
 

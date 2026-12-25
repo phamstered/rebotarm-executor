@@ -323,14 +323,18 @@ ros2 topic pub --once /stm32/zero_position/set std_msgs/msg/UInt32 '{data: 1}'
 活动 session 每 1 秒执行一次 Agent ping，传入的超时参数为 20 ms。单次失败不会销毁实体；
 只有连续 3 次 ping 失败才重建 session。`rclc_executor_spin_some()` 的
 `RCL_RET_TIMEOUT` 表示等待期内没有就绪数据，按正常结果处理；其他 executor 错误
-也必须连续出现 3 次才触发重建。executor 的 spin 等待参数为 1 ms，常规循环末尾另有
-一个 tick 的等待。实际耗时还包括传输、回调及维护操作。该通信判定不改变 TRACK 100 ms 转 HOLD 和命令
+也必须连续出现 3 次才触发重建。executor 取发布定时器、ping、校时中最近的剩余等待时间，上限 4 ms。常规 spin 后不再固定等待。
+若同一 tick 连续四次立即返回且本轮有等待预算，至多等一个 tick，收到 USB 数据可立即唤醒。
+首个活动 ping 与初次校时错开约 500 ms，正常间隔仍为 1 s。诊断首发目标为会话建立后约 250 ms，
+与控制或零点状态同轮到期时最多让出一个正常发布周期，逾期优先补上。实际耗时还包括传输、回调及维护操作。该通信判定不改变 TRACK 100 ms 转 HOLD 和命令
 丢失 500 ms 锁存 fault 11 的电机安全策略。
 
 固件直接编译 `USB_DEVICE/App/microros_usb_transport.c`。可选 `MOTOR_TIMING_TRACE` 的[本地采集](./ros2-freertos-performance)不新增话题或诊断字段。USB CDC 使用异步传输。micro-ROS `write()` 将完整字节流复制到 RAM_D2 中的
 16 KiB TX 环形队列后立即返回；独立 `usbTx` 任务以最多 512 字节一批提交 CDC，
 发送完成中断通过 FreeRTOS semaphore 唤醒该任务。OTG HS IRQ 使用可调用
-`FromISR` API 的优先级 5。RX 环形队列为 8 KiB。发布周期为 4 ms（250 Hz 目标），
+`FromISR` API 的优先级 5。RX 环形队列为 8 KiB，留一个空字节。ISR 整包入队后在空转非空时通知，无法容纳则整包拒收并计数。
+零超时空读直接返回，正超时复查队列并按剩余 RTOS tick 等待，接收令牌不能重新开始超时。
+会话外开始发现前丢弃旧 RX 字节，活动会话中的 ping、校时不重置队列。发布周期为 4 ms（250 Hz 目标），
 验收要求在 100 Hz JointCommand 输入下 Jetson 实收 JointState 持续高于 200 Hz。
 旧阻塞式写入同时发布 JointState/HardwareStatus 时仅约 75 Hz，且会造成 RX overflow。
 

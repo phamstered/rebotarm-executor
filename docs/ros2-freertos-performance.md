@@ -75,8 +75,8 @@ CAN RX 中断 → 带时间戳的队列 → 电机任务 ← 安全任务与看�
 
 ### 1. 先改接收等待和超期调度
 
-- **USB**。[基线传输层](https://github.com/phamstered/micro_ros_stm32cubemx_utils/blob/a010c23/extra_sources/microros_transports/usb_cdc_transport.c#L147-L280)运行时替换 CDC 回调。现有空读会先睡一个 tick，包括零超时。建议入环并发布写指针后通知任务，零超时立即返回，正超时只等剩余预算。以环形区为准，睡前复查，覆盖突发、满环、断连与重连。保留整包丢弃计数、8 KiB RX、16 KiB 异步 TX。当前构建直接编译项目维护的 `USB_DEVICE/App/microros_usb_transport.c`，源自上述固定版本，保留相同的异步发送模型。
-- **XRCE**。[通信循环](https://github.com/phamstered/rebotarm-executor/blob/72a1814/Core/Src/freertos.c#L1488-L1531)现为 1 ms spin 预算加固定等待。改为等 RX 或最近的发布、探测、校时截止时间，限制每轮处理量，空闲不忙转，无输入仍按期发布。一个任务串行访问 session。现有校时后已先处理输入，继续保留。分别记录 1 s ping、5 s 校时、服务应答与多话题集中发布的耗时，错开维护操作并限制推迟时间。20 ms ping 和 10 ms 校时是调用参数，均可能跨越 4 ms 发布周期。
+- **P1 USB。** 构建直接使用 `USB_DEVICE/App/microros_usb_transport.c`。相对[基线传输层](https://github.com/phamstered/micro_ros_stm32cubemx_utils/blob/a010c23/extra_sources/microros_transports/usb_cdc_transport.c#L147-L280)，改成 ISR 整包入环、发布写指针后用静态信号量唤醒。零超时立即返回，正超时只等剩余预算。多包合并、过期信号和会话切换均以实际可读字节为准。保留整包丢弃计数、8 KiB RX 和 16 KiB 异步 TX。
+- **P1 XRCE。** [原始通信循环](https://github.com/phamstered/rebotarm-executor/blob/72a1814/Core/Src/freertos.c#L1488-L1531)使用 1 ms spin 加固定等待。当前按最近发布、探测和校时截止时间选择 spin 预算，空闲回退仍可被 RX 唤醒。一个任务串行访问 session。首次诊断和 ping 错相，周期诊断与零点或控制状态碰撞时最多推迟一拍。ping 与校时之后先回到 executor。20 ms ping 和 10 ms 校时是调用参数，实际阻塞时间仍可能超过 4 ms。
 - **控制任务**。[唤醒基准](https://github.com/phamstered/rebotarm-executor/blob/72a1814/Core/Src/freertos.c#L110-L129)目前在初始化前设定。初始化及零点维护完成后重新设定基准。正常运行按绝对时刻推进，超期后跳到下一个未来时刻，记录漏拍，不突发补发旧目标。STOP 和超时检查不能随旧目标一起跳过。
 
 ### 2. 让反馈立即可用，保持发送节拍
