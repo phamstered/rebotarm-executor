@@ -11,6 +11,7 @@ static bool tx_empty = true;
 static uint32_t tx_free = 8;
 static bool tick_advancing, fail_send;
 bool fdcan1_tx_empty(void) { return tx_empty; }
+void fdcan1_watch_stop_drain(bool wait) { (void)wait; }
 uint32_t fdcan1_tx_free(void) { return tx_free; }
 uint32_t HAL_GetTick(void) { return tick_advancing ? clock_ms++ : clock_ms; }
 uint8_t fdcanx_send_data(FDCAN_HandleTypeDef *h, uint16_t id, uint8_t *data, uint32_t len)

@@ -221,6 +221,40 @@ bool fdcan1_tx_empty(void)
         hfdcan1.Instance->TXBRP == 0U;
 }
 
+void fdcan1_watch_stop_drain(bool wait)
+{
+    /* Only the motor task arms TFE. RX already uses interrupt line 0.
+     * Leave RX and the other controller untouched. */
+    bool armed = __HAL_FDCAN_GET_IT_SOURCE(&hfdcan1, FDCAN_IT_TX_FIFO_EMPTY) != 0U;
+    if (!wait) {
+        if (armed) __HAL_FDCAN_DISABLE_IT(&hfdcan1, FDCAN_IT_TX_FIFO_EMPTY);
+        return;
+    }
+    if (armed || !fdcan1_rx_task_handle) return;
+
+    /* Discard the previous batch's flag BEFORE sampling. If the current
+     * batch finished already, post the hint directly. A later drain latches
+     * TFE even in the window between the sample and enabling its source. */
+    __HAL_FDCAN_CLEAR_FLAG(&hfdcan1, FDCAN_FLAG_TX_FIFO_EMPTY);
+    if (fdcan1_tx_empty()) {
+        (void)xTaskNotifyGive(fdcan1_rx_task_handle);
+    } else {
+        __HAL_FDCAN_ENABLE_IT(&hfdcan1, FDCAN_IT_TX_FIFO_EMPTY);
+    }
+}
+
+void HAL_FDCAN_TxFifoEmptyCallback(FDCAN_HandleTypeDef *hfdcan)
+{
+    if (hfdcan != &hfdcan1) return;
+    /* HAL has acknowledged the flag. No queue operations or proof in the ISR. */
+    __HAL_FDCAN_DISABLE_IT(hfdcan, FDCAN_IT_TX_FIFO_EMPTY);
+    if (fdcan1_rx_task_handle) {
+        BaseType_t woken = pdFALSE;
+        vTaskNotifyGiveFromISR(fdcan1_rx_task_handle, &woken);
+        portYIELD_FROM_ISR(woken);
+    }
+}
+
 uint32_t fdcan1_tx_free(void)
 {
     return HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1);

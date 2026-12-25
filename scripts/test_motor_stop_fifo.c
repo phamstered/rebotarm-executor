@@ -12,6 +12,8 @@ static BspFdcanFrame tx_queue[TX_CAPACITY], accepted[HISTORY_CAPACITY];
 static BspFdcanFrame rx_queue[HISTORY_CAPACITY];
 static unsigned tx_head, tx_count, accepted_count, rx_head, rx_count;
 static unsigned stop_transmitted, full_send_attempts;
+static bool drain_armed;
+static unsigned arm_count;
 static uint32_t clock_ms;
 static bool advance_clock, drain_on_tick, reply_to_requests, fail_send, boot_order_check;
 
@@ -74,6 +76,11 @@ uint32_t HAL_GetTick(void)
 
 uint32_t fdcan1_tx_free(void) { return TX_CAPACITY - tx_count; }
 bool fdcan1_tx_empty(void) { return tx_count == 0; }
+void fdcan1_watch_stop_drain(bool wait)
+{
+    if (wait && !drain_armed) ++arm_count;
+    drain_armed = wait;
+}
 
 uint8_t fdcanx_send_data(FDCAN_HandleTypeDef *handle, uint16_t id,
                         uint8_t *data, uint32_t length)
@@ -121,6 +128,8 @@ static void fixture(void)
     }
     tx_head = tx_count = accepted_count = rx_head = rx_count = 0;
     stop_transmitted = full_send_attempts = 0;
+    drain_armed = false;
+    arm_count = 0;
     clock_ms = 100;
     advance_clock = drain_on_tick = reply_to_requests = fail_send = boot_order_check = false;
 }
@@ -145,6 +154,102 @@ static void assert_all_unknown_stops(unsigned count)
         ++seen[2 * (motor - 1) + channel];
     }
     for (unsigned i = 0; i < 14; ++i) assert(seen[i] == 1);
+}
+
+static void test_silent_bus_stop(void)
+{
+    /* A silent bus gives no RX wakeups. Only FIFO-empty hints are delivered
+     * before the next 4 ms deadline. Exercise the two-batch unknown-mode path. */
+    fixture();
+    clock_ms = UINT32_MAX - 1U;
+    MotorBridgeCommand command = disable(33);
+    assert(motor_bridge_accept_command(&command, clock_ms));
+    motor_bridge_service_events(clock_ms);
+    assert(accepted_count == 8 && state.disable_pending && drain_armed && arm_count == 1);
+    motor_bridge_service_events(clock_ms); /* A duplicate hint cannot advance the queue. */
+    assert(accepted_count == 8 && arm_count == 1 && !disabled_proven(clock_ms));
+    drain(TX_CAPACITY);
+    drain_armed = false;
+    motor_bridge_service_events(++clock_ms);
+    assert_all_unknown_stops(accepted_count);
+    assert(state.disable_tx_wait && drain_armed && arm_count == 2);
+    drain(5);
+    drain_armed = false; /* Early interrupt: the final transmit request is still pending. */
+    motor_bridge_service_events(clock_ms);
+    assert(tx_count == 1 && state.disable_tx_wait && drain_armed && arm_count == 3);
+    drain(1);
+    drain_armed = false;
+    motor_bridge_service_events(++clock_ms);
+    assert(!state.disable_tx_wait && !state.disable_pending && !drain_armed);
+    assert(state.disable_ms == 0 && !disabled_proven(clock_ms));
+    for (unsigned i = 0; i < 7; ++i) push_feedback(i, clock_ms);
+    motor_bridge_service_events(clock_ms);
+    assert(!disabled_proven(clock_ms)); /* Same tick as drain is insufficient. */
+    ++clock_ms;
+    for (unsigned i = 0; i < 7; ++i) push_feedback(i, clock_ms);
+    motor_bridge_service_events(clock_ms);
+    assert(disabled_proven(clock_ms) && accepted_count == 14 && !drain_armed);
+    motor_bridge_control_step(++clock_ms);
+    assert(accepted_count == 21 && arm_count == 3 && !drain_armed);
+}
+
+/* Synthetic bus. Each frame finishes in 125 us. No RX or scheduler cost.
+ * Suppressing the interrupt models the existing deadline fallback. */
+static unsigned silent_stop_time(unsigned deadline, bool known_mode, bool deliver_irq)
+{
+    fixture();
+    unsigned start_us = 104000U - deadline;
+    clock_ms = start_us / 1000U;
+    if (known_mode) {
+        for (unsigned i = 0; i < 7; ++i) state.control.control_modes[i] = DAMIAO_MODE_MIT;
+    }
+    MotorBridgeCommand command = disable(1);
+    assert(motor_bridge_accept_command(&command, clock_ms));
+    motor_bridge_service_events(clock_ms);
+    unsigned next_tx = 125;
+    for (;;) {
+        unsigned us = next_tx < deadline ? next_tx : deadline;
+        assert(us < 12000U);
+        clock_ms = (start_us + us) / 1000U;
+        bool irq = false;
+        if (us == next_tx) {
+            drain(1);
+            if (!tx_count && deliver_irq && drain_armed) {
+                drain_armed = false;
+                irq = true;
+            }
+            next_tx = tx_count ? us + 125U : UINT32_MAX;
+        }
+        if (us == deadline) {
+            motor_bridge_control_step(clock_ms);
+            deadline += 4000U;
+        } else if (irq) {
+            motor_bridge_service_events(clock_ms);
+        }
+        if (!state.disable_pending && !state.disable_tx_wait) {
+            assert(stop_transmitted == (known_mode ? 7U : 14U));
+            assert(!disabled_proven(clock_ms) && !full_send_attempts && !drain_armed);
+            return us;
+        }
+        if (tx_count && next_tx == UINT32_MAX) next_tx = us + 125U;
+    }
+}
+
+static void test_stop_phase_sweep(void)
+{
+    for (unsigned known = 0; known <= 1; ++known) {
+        unsigned frames = known ? 7 : 14;
+        unsigned worst = 0;
+        for (unsigned first = 1; first <= 4000; ++first) {
+            unsigned fallback = silent_stop_time(first, known, false);
+            unsigned event = silent_stop_time(first, known, true);
+            assert(event == frames * 125U && event <= fallback);
+            if (fallback > worst) worst = fallback;
+        }
+        assert(worst > frames * 125U);
+        printf("Silent bus model, %u frames, 4000 phases: max fallback %u us, IRQ %u us\n",
+               frames, worst, frames * 125U);
+    }
 }
 
 static void test_partial_stop_and_repeated_requests(void)
@@ -181,6 +286,7 @@ static void test_transmit_and_feedback_proof(void)
     assert(motor_bridge_accept_command(&command, 100));
     motor_bridge_control_step(100);
     assert(tx_count == 7 && state.disable_tx_wait && !disabled_proven(101));
+    assert(drain_armed && arm_count == 1);
     /* Reception newer than command acceptance but before TX completion is insufficient. */
     for (unsigned i = 0; i < 7; ++i) push_feedback(i, 101);
     clock_ms = 102;
@@ -191,7 +297,9 @@ static void test_transmit_and_feedback_proof(void)
     assert(state.snapshot.last_command_sequence == 11);
     drain(TX_CAPACITY);
     clock_ms = 103;
+    /* No IRQ delivered. The normal deadline still detects the drain and disarms. */
     motor_bridge_control_step(clock_ms);
+    assert(!drain_armed && arm_count == 1);
     assert(!state.disable_pending && !state.disable_tx_wait);
     assert(state.disable_ms == clock_ms && !disabled_proven(clock_ms));
     for (unsigned i = 0; i < 7; ++i) push_feedback(i, 103);
@@ -212,6 +320,7 @@ static void test_hard_error_keeps_stop_pending(void)
     fail_send = true;
     assert(!send_disable());
     assert(accepted_count == 0 && state.disable_pending);
+    assert(!drain_armed && !arm_count);
     assert(state.snapshot.fault_code == MOTOR_FAULT_CAN_TX);
     fail_send = false;
     assert(!send_disable());
@@ -612,6 +721,7 @@ static void test_real_boot_orders_stop_before_feedback(void)
     assert(state.initialized && state.control.verified_joint_mask == MV2_ALL);
     assert(state.snapshot.mode == MOTOR_MODE_DISABLE && state.snapshot.fault_code == MOTOR_FAULT_NONE);
     assert(stop_transmitted == 14 && full_send_attempts == 0);
+    assert(!drain_armed && !arm_count);
     assert_all_unknown_stops(14);
     assert(!disabled_proven(clock_ms)); /* Startup alone cannot authorize a mode switch. */
     for (unsigned i = 0; i < accepted_count; ++i) assert(accepted[i].data[7] != 0xfc);
@@ -973,6 +1083,8 @@ int main(void)
     test_deadlines_and_event_budget();
     test_event_drain_and_stop_priority();
     test_bounded_rx_and_fault();
+    test_silent_bus_stop();
+    test_stop_phase_sweep();
     test_partial_stop_and_repeated_requests();
     test_transmit_and_feedback_proof();
     test_hard_error_keeps_stop_pending();

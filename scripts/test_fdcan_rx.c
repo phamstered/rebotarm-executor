@@ -12,6 +12,7 @@ enum {
     HAL_OK = 0, FDCAN_STANDARD_ID = 0, FDCAN_DATA_FRAME = 0, FDCAN_CLASSIC_CAN = 0,
     FDCAN_RX_FIFO0 = 0, FDCAN_NO_TX_EVENTS, FDCAN_ESI_ACTIVE, FDCAN_BRS_OFF,
     FDCAN_IT_RX_FIFO0_NEW_MESSAGE = 1, FDCAN_IT_RX_FIFO0_MESSAGE_LOST = 2,
+    FDCAN_IT_TX_FIFO_EMPTY = 4, FDCAN_FLAG_TX_FIFO_EMPTY = 4,
     FDCAN_DLC_BYTES_0 = 0, FDCAN_DLC_BYTES_1, FDCAN_DLC_BYTES_2, FDCAN_DLC_BYTES_3,
     FDCAN_DLC_BYTES_4, FDCAN_DLC_BYTES_5, FDCAN_DLC_BYTES_6, FDCAN_DLC_BYTES_7, FDCAN_DLC_BYTES_8
 };
@@ -21,7 +22,11 @@ enum {
 #define HAL_FDCAN_Start(...) ((void)0)
 #define HAL_FDCAN_ActivateNotification(h, m, b) do { if ((h) == &hfdcan1) flags = (m); } while (0)
 #define HAL_FDCAN_AddMessageToTxFifoQ(h, hdr, buf) ((void)(h), (void)(hdr), (void)(buf), HAL_OK)
-#define HAL_FDCAN_GetTxFifoFreeLevel(h) ((h)->Init.TxFifoQueueElmtsNbr)
+#define HAL_FDCAN_GetTxFifoFreeLevel(h) (slots)
+#define __HAL_FDCAN_GET_IT_SOURCE(h, mask) (flags & (mask))
+#define __HAL_FDCAN_CLEAR_FLAG(h, mask) do { latched &= ~(mask); } while (0)
+#define __HAL_FDCAN_ENABLE_IT(h, mask) enable_it(h, mask)
+#define __HAL_FDCAN_DISABLE_IT(h, mask) do { assert((h) == &hfdcan1); flags &= ~(mask); } while (0)
 #define FDCAN_FILTER_MASK 0
 #define FDCAN_FILTER_TO_RXFIFO0 0
 typedef struct {
@@ -31,10 +36,33 @@ typedef struct {
     uint32_t Identifier, IdType, TxFrameType, RxFrameType, DataLength, ErrorStateIndicator;
     uint32_t BitRateSwitch, FDFormat, TxEventFifoControl, MessageMarker;
 } FDCAN_RxHeaderTypeDef, FDCAN_TxHeaderTypeDef;
-FDCAN_HandleTypeDef hfdcan1 = {.Init.RxFifo0ElmtsNbr = 8U}, hfdcan2;
+static HostCanRegisters registers;
+FDCAN_HandleTypeDef hfdcan1 = {
+    .Init = {.RxFifo0ElmtsNbr = 8U, .TxFifoQueueElmtsNbr = 8U}, .Instance = &registers
+}, hfdcan2;
 static FDCAN_RxHeaderTypeDef fifo[64];
 static uint32_t read_pos, pushed, flags, wakes, tick, arrivals;
+static uint32_t slots, latched, task_wakes;
+static bool drain_before_enable;
 uint32_t HAL_GetTick(void) { return tick++; }
+
+static void enable_it(FDCAN_HandleTypeDef *h, uint32_t mask)
+{
+    assert(h == &hfdcan1 && mask == FDCAN_IT_TX_FIFO_EMPTY);
+    if (drain_before_enable) {
+        slots = 8;
+        registers.TXBRP = 0;
+        latched |= FDCAN_FLAG_TX_FIFO_EMPTY;
+        drain_before_enable = false;
+    }
+    flags |= mask;
+}
+
+static void xTaskNotifyGive(TaskHandle_t task)
+{
+    assert(task == fifo);
+    ++task_wakes;
+}
 
 static void vTaskNotifyGiveFromISR(TaskHandle_t task, BaseType_t *woken)
 {
@@ -70,6 +98,52 @@ static int HAL_FDCAN_GetRxMessage(FDCAN_HandleTypeDef *h, uint32_t location,
 }
 
 #include "../User/bsp_fdcan.c"
+
+static void deliver_empty_irq(void)
+{
+    if ((flags & FDCAN_IT_TX_FIFO_EMPTY) && (latched & FDCAN_FLAG_TX_FIFO_EMPTY)) {
+        latched &= ~FDCAN_FLAG_TX_FIFO_EMPTY;
+        HAL_FDCAN_TxFifoEmptyCallback(&hfdcan1);
+    }
+}
+
+static void test_stop_drain_event(void)
+{
+    unsigned initial = wakes;
+    assert(flags == 3 && task_wakes == 0);
+    latched = FDCAN_FLAG_TX_FIFO_EMPTY; /* A previous idle batch. */
+    slots = 8;
+    registers.TXBRP = 1;
+    fdcan1_watch_stop_drain(true);
+    deliver_empty_irq();
+    assert(!latched && flags == 7 && !task_wakes && wakes == initial);
+    HAL_FDCAN_TxFifoEmptyCallback(&hfdcan2);
+    assert(flags == 7 && wakes == initial);
+    registers.TXBRP = 0;
+    latched = FDCAN_FLAG_TX_FIFO_EMPTY;
+    fdcan1_watch_stop_drain(true); /* Do not discard an already pending hint. */
+    deliver_empty_irq();
+    assert(!latched && flags == 3 && wakes == initial + 1);
+    latched = FDCAN_FLAG_TX_FIFO_EMPTY;
+    deliver_empty_irq();
+    assert(wakes == initial + 1); /* One shot. */
+
+    fdcan1_watch_stop_drain(true); /* Already empty while installing the watch. */
+    assert(task_wakes == 1 && !latched && flags == 3);
+    slots = 7;
+    drain_before_enable = true;
+    fdcan1_watch_stop_drain(true);
+    deliver_empty_irq();
+    assert(flags == 3 && wakes == initial + 2 && task_wakes == 1);
+    slots = 0;
+    fdcan1_watch_stop_drain(true);
+    assert(flags == 7);
+    fdcan1_watch_stop_drain(false);
+    assert(flags == 3);
+    fdcan1_register_rx_task(NULL);
+    fdcan1_watch_stop_drain(true);
+    assert(flags == 3 && task_wakes == 1 && wakes == initial + 2);
+}
 
 int main(void)
 {
@@ -110,5 +184,6 @@ int main(void)
     fdcan1_get_rx_stats(&stats);
     assert(stats.fifo_peak == 8 && stats.queue_peak == 15 && stats.fifo_lost_events == 1);
     assert(stats.software_overflows == 1 && stats.invalid_frames == 5);
-    puts("FDCAN interrupt watermark, event coalescing, overflow and DLC tests passed");
+    test_stop_drain_event();
+    puts("FDCAN watermark, coalescing, overflow, DLC and one-shot STOP drain tests passed");
 }
