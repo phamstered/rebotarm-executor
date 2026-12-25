@@ -16,6 +16,12 @@ typedef struct {
     uint8_t data[8];
 } BspFdcanFrame;
 
+typedef struct {
+    uint32_t fifo_lost_events, software_overflows;
+    uint32_t fifo_peak, queue_peak, invalid_frames;
+} BspFdcanRxStats;
+
+void fdcan1_get_rx_stats(BspFdcanRxStats *stats);
 void bsp_can_filter_start(void);
 uint8_t fdcanx_send_data(FDCAN_HandleTypeDef *hfdcan, uint16_t id, uint8_t *data, uint32_t len);
 uint8_t fdcanx_receive(FDCAN_HandleTypeDef *hfdcan, uint16_t *rec_id, uint8_t *buf);

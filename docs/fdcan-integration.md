@@ -5,7 +5,7 @@
 `FrameFormat = FDCAN_FRAME_CLASSIC`；`User/bsp_fdcan.c` 发送时
 `FDFormat = FDCAN_CLASSIC_CAN`、`BitRateSwitch = FDCAN_BRS_OFF`。仲裁速率
 1 Mbit/s。两路均已初始化并启动，电机桥仅通过 FDCAN1 控制七轴，周期为 4 ms。
-现行控制与停机行为见 [ROS 2 接口](./ros2-interface)，双路分线仅为[优化提案](./ros2-freertos-performance)。
+现行控制与停机行为见 [ROS 2 接口](./ros2-interface)，[单路调度与测量](./ros2-freertos-performance)保留相同接线。
 下文从「概述」起保留早期 FD + BRS 迁移笔记，其中的 5 Mbit/s 数据段、
 `StartCanDemoTask` 和 FDCAN2 未初始化的说明均不适用于当前构建。
 :::
@@ -13,6 +13,13 @@
 现行 FDCAN1 共有 8 个发送槽。七轴 MIT 重新使能时，若本周期的反馈轮询占用了
 所需空间，控制任务会等到后续周期重新检查所有使能条件。详见
 [使能排队和超时](./ros2-interface#can-控制周期与总线负载)。
+
+### 当前 FDCAN1 接收与排队
+
+- ISR 在入口采样 FIFO0 水位，按配置最多取 8 帧并合并通知。HAL 按 DLC 复制，先用最大载荷的暂存区，再检查标准 ID、数据帧、经典 CAN 和 1～8 字节。电机协议仅消费 8 字节，短帧不会挡住同批后续回复。每帧记录 HAL 接收时间。
+- 16 槽单生产者单消费者环保留一个空槽。满时丢弃新帧并计数。`fdcan1_get_rx_stats()` 分开给出硬件 FIFO 丢失事件、软件溢出、硬件与软件水位峰值、无效读取次数。多个硬件丢帧可能合并为一个标志，不能据此推断精确丢帧数。24 项 ROS 诊断不扩展。
+- 电机任务是唯一消费者。收到通知时处理反馈和停机，运动目标、使能与轮询仍只在 4 ms 截止时处理。启动与零点维护期间由同一任务的阻塞寄存器流程消费。单 tick 超过 12 次事件唤醒时先处理待发 STOP，再让出一拍 RTOS tick。正常控制不等待总线排空。
+- 本轮未改引脚、IRQ 优先级、消息 RAM 或路由。验证时对照 ISR 入队、任务取出和 TX 入队记录，用物理总线分析仪独立检查线上时刻。
 
 ## 概述
 

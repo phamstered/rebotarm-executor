@@ -237,19 +237,19 @@ static int protocol_recv(uint16_t *can_id, uint8_t *data,
     (void)ctx;
     uint32_t start = HAL_GetTick();
     for (;;) {
-#if MOTOR_BENCH_JOINT7_POSVEL
         uint32_t received_ms;
-        if (fdcan1_get_rx_data_at(can_id, data, &received_ms) == DAMIAO_DLC) {
+        uint8_t len = fdcan1_get_rx_data_at(can_id, data, &received_ms);
+        if (len == DAMIAO_DLC) {
+#if MOTOR_BENCH_JOINT7_POSVEL
             bench_trace_can(MOTOR_BENCH_TRACE_RX, *can_id, data, received_ms);
-#else
-        if (fdcan1_get_rx_data(can_id, data) == DAMIAO_DLC) {
 #endif
             return 0;
         }
         uint32_t elapsed = HAL_GetTick() - start;
-        if (elapsed >= timeout_ms) {
-            return -1;
-        }
+        if (elapsed >= timeout_ms) return -1;
+        /* Multiple FIFO entries share one notification. Skip short frames
+         * before sleeping so a valid register reply behind one is not lost. */
+        if (len) continue;
         if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(timeout_ms - elapsed)) == 0U) {
             return -1;
         }
@@ -1056,12 +1056,17 @@ static bool precise_seed_step(uint32_t now)
     return false;
 }
 
-static void consume_feedback(uint32_t now_ms)
+static uint32_t consume_feedback(uint32_t now_ms)
 {
     uint16_t can_id;
     uint32_t received_ms;
     uint8_t data[DAMIAO_DLC];
-    while (fdcan1_get_rx_data_at(&can_id, data, &received_ms) == DAMIAO_DLC) {
+    for (unsigned n = 0U; n < BSP_FDCAN_RX_QUEUE_DEPTH - 1U; ++n) {
+        uint8_t len = fdcan1_get_rx_data_at(&can_id, data, &received_ms);
+        if (!len) break;
+        if (len != DAMIAO_DLC) continue;
+        /* IRQs may enqueue a frame after the task sampled its start time. */
+        if ((int32_t)(received_ms - now_ms) > 0) now_ms = received_ms;
 #if MOTOR_BENCH_JOINT7_POSVEL
         bench_trace_can(MOTOR_BENCH_TRACE_RX, can_id, data, received_ms);
 #endif
@@ -1086,7 +1091,7 @@ static void consume_feedback(uint32_t now_ms)
                 state.snapshot.position[i] = feedback.pos;
                 state.snapshot.velocity[i] = feedback.vel;
                 state.snapshot.effort[i] = feedback.torq;
-                state.snapshot.last_feedback_ms[i] = now_ms;
+                state.snapshot.last_feedback_ms[i] = received_ms;
                 state.received_feedback_ms[i] = received_ms;
 #if MOTOR_TIMING_TRACE
                 decoded_at[i] = motor_timing_stamp();
@@ -1118,6 +1123,7 @@ static void consume_feedback(uint32_t now_ms)
     state.snapshot.feedback_valid =
         (state.feedback_valid_mask & MOTOR_BRIDGE_ACTIVE_JOINT_MASK) ==
             MOTOR_BRIDGE_ACTIVE_JOINT_MASK;
+    return now_ms;
 }
 
 #if MOTOR_BENCH_JOINT7_POSVEL
@@ -1143,7 +1149,6 @@ static bool enforce_joint7_bench_feedback(uint32_t now_ms, bool was_active)
     state.control.pos_vel_supported_mask = 0;
     state.snapshot.fault_code = bench_latched_fault();
     set_mode(MOTOR_MODE_DISABLE); /* Revokes the lease through the normal path. */
-    (void)send_disable();
     return true;
 }
 #endif
@@ -1201,6 +1206,30 @@ static float mit_feedforward(uint32_t i, uint32_t now_ms)
     return state.command.effort[i] < lower ? lower : state.command.effort[i];
 }
 
+static void service_stop(uint32_t now_ms)
+{
+    if (state.disable_pending) (void)send_disable();
+    if (!state.disable_tx_wait) return;
+    /* Keep the wire-empty check and proof timestamp together. Never wait for
+     * bus progress under the IRQ mask. Require feedback strictly after it. */
+    taskENTER_CRITICAL();
+    MT_START(masked_start);
+    bool drained = fdcan1_tx_empty();
+    if (drained) {
+        uint32_t observed = HAL_GetTick();
+        if ((int32_t)(observed - now_ms) > 0) now_ms = observed;
+        state.disable_tx_wait = false;
+        state.disable_ms = now_ms;
+    }
+    MT_END(MT_MASKED, masked_start);
+    taskEXIT_CRITICAL();
+    if (drained) {
+        motor_timing_drained(state.snapshot.last_command_sequence);
+        for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i)
+            state.last_feedback_request_ms[i] = now_ms - DISABLED_FEEDBACK_REQUEST_MS;
+    }
+}
+
 static void control_step_locked(uint32_t now_ms)
 {
     uint8_t data[DAMIAO_DLC];
@@ -1209,29 +1238,26 @@ static void control_step_locked(uint32_t now_ms)
     motor_bench_startup_tick(&motor_bench_startup_meta, now_ms);
     (void)motor_bench_profile_deadline(&motor_bench_profile, now_ms);
 #endif
-    if (state.disable_pending) (void)send_disable();
-    /* Wait for actual CAN transmission before requesting post-stop feedback.
-     * This is a nonblocking FIFO query, never a busy wait in the 4 ms loop. */
-    if (state.disable_tx_wait && fdcan1_tx_empty()) {
-        state.disable_tx_wait = false;
-        motor_timing_drained(state.snapshot.last_command_sequence);
-        state.disable_ms = now_ms;
-        for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i)
-            state.last_feedback_request_ms[i] = now_ms - DISABLED_FEEDBACK_REQUEST_MS;
-    }
+    bool stop_attempted = state.disable_pending;
+    service_stop(now_ms);
 #if MOTOR_BENCH_JOINT7_POSVEL
     bool bench_was_active = state.snapshot.mode != MOTOR_MODE_DISABLE;
 #endif
-    consume_feedback(now_ms);
+    now_ms = consume_feedback(now_ms);
     check_idle_grant(now_ms);
 #if MOTOR_BENCH_JOINT7_POSVEL
-    if (enforce_joint7_bench_feedback(now_ms, bench_was_active)) return;
+    if (enforce_joint7_bench_feedback(now_ms, bench_was_active)) {
+        (void)send_disable();
+        return;
+    }
     if ((state.disable_pending || state.disable_tx_wait) && motor_bench_profile.status.busy) {
         MotorBenchProfileEnvironment environment = bench_profile_environment(now_ms);
         motor_bench_profile_step(&motor_bench_profile, &environment, now_ms,
                                   bench_profile_send, NULL);
     }
 #endif
+    /* A fault decoded at the deadline must not wait for the following beat. */
+    if (state.disable_pending && !stop_attempted) (void)send_disable();
     if (state.disable_pending || state.disable_tx_wait) return;
     recovery_step(now_ms);
     motor_v2_step(&state.control, disabled_proven(now_ms) &&
@@ -1453,21 +1479,65 @@ static void control_step_locked(uint32_t now_ms)
     motor_timing_batch(state.snapshot.last_command_sequence, selected, queued);
 }
 
-void motor_bridge_control_step(uint32_t now_ms)
+bool motor_bridge_stop_pending(void)
 {
-    /* Maintenance uses blocking register helpers and stays outside this lock.
-     * The normal path contains bounded RX dequeue and nonblocking CAN enqueues;
-     * serialize it with callbacks so DISABLE cannot race a late enable/frame. */
-    if (state.zero_snapshot.busy) { process_zero_request(); return; }
+    taskENTER_CRITICAL();
+    bool pending = state.disable_pending;
+    taskEXIT_CRITICAL();
+    return pending;
+}
+
+void motor_bridge_service_events(uint32_t now_ms)
+{
+    if (state.zero_snapshot.busy) return; /* Maintenance owns protocol_recv. */
+    MT_START(rx_start);
+    vTaskSuspendAll();
+    bool stop_attempted = state.disable_pending;
+    service_stop(now_ms);
+#if MOTOR_BENCH_JOINT7_POSVEL
+    bool was_active = state.snapshot.mode != MOTOR_MODE_DISABLE;
+#endif
+    now_ms = consume_feedback(now_ms);
+#if MOTOR_BENCH_JOINT7_POSVEL
+    (void)enforce_joint7_bench_feedback(now_ms, was_active);
+#endif
+    /* Do not advance a mode switch, poll, enable or emit a target on RX.
+     * A newly reported fault or unexpected enabled axis may only stop. */
+    uint32_t selected = state.using_v2 ? state.command_v2.active_joint_mask : state.mit_joint_mask;
+    if (!state.have_command || state.snapshot.mode == MOTOR_MODE_DISABLE) selected = 0U;
+    for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i) {
+        if (state.motor_enabled[i] && !(selected & (1U << i))) {
+            if (state.snapshot.mode != MOTOR_MODE_DISABLE) set_mode(MOTOR_MODE_DISABLE);
+            else if (!state.disable_pending && !state.disable_tx_wait &&
+                     (int32_t)(state.received_feedback_ms[i] - state.disable_ms) > 0) {
+                request_disable();
+            }
+            if (state.disable_pending || state.disable_tx_wait) break;
+        }
+    }
+    if (state.disable_pending && !stop_attempted) (void)send_disable();
+    (void)xTaskResumeAll();
+    MT_END(MT_RX_WORK, rx_start);
+}
+
+bool motor_bridge_control_step(uint32_t now_ms)
+{
+    if (state.zero_snapshot.busy) {
+        process_zero_request();
+        return true;
+    }
     MT_START(step_start);
     motor_timing_step();
-    taskENTER_CRITICAL();
-    MT_START(masked_start);
+    /* Only tasks write bridge state. Keep command validation and all HAL
+     * enqueues serialized with STOP, but let FDCAN, USB and timebase IRQs run.
+     * The ISR only appends frames and posts a notification. No sleep or kernel
+     * wait is permitted until scheduling resumes. */
+    vTaskSuspendAll();
     control_step_locked(now_ms);
-    MT_END(MT_MASKED, masked_start);
     MT_LOG(MT_CONTROL, state.snapshot.last_command_sequence, state.snapshot.mode, state.snapshot.fault_code);
-    taskEXIT_CRITICAL();
+    (void)xTaskResumeAll();
     MT_END(MT_STEP, step_start);
+    return false;
 }
 
 void motor_bridge_safety_step(uint32_t now_ms)

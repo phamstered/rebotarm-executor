@@ -1,4 +1,5 @@
 #include "bsp_fdcan.h"
+#include <string.h>
 #include "motor_timing.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -13,12 +14,13 @@ typedef struct {
 #endif
     volatile uint8_t head;
     volatile uint8_t tail;
-    volatile uint32_t overflow_count;
+    volatile uint32_t overflow_count, peak;
 } BspFdcanRxQueue;
 
 /* ISR 单生产者、任务单消费者的静态环形队列。 */
 static BspFdcanRxQueue fdcan1_rx_queue;
 static TaskHandle_t fdcan1_rx_task_handle = NULL;
+static volatile uint32_t fdcan1_fifo_peak, fdcan1_lost_events, fdcan1_invalid_frames;
 
 static BspFdcanRxQueue fdcan2_rx_queue;
 static TaskHandle_t fdcan2_rx_task_handle = NULL;
@@ -38,17 +40,17 @@ static uint8_t fdcan_length_from_dlc(uint32_t dlc)
     /* HAL_FDCAN_GetRxMessage returns the raw DLC code (0..15), not the
      * shifted FDCAN_DLC_BYTES_x value used when transmitting. */
     uint32_t code = (dlc <= 0x0FU) ? dlc : (dlc >> 16U);
-    return (uint8_t)((code <= 8U) ? code : 8U);
+    return (uint8_t)((code <= 8U) ? code : 0U);
 }
 
-static void fdcan_queue_push_from_isr(BspFdcanRxQueue *queue,
+static bool fdcan_queue_push_from_isr(BspFdcanRxQueue *queue,
                                       const BspFdcanFrame *frame)
 {
     uint8_t next = (uint8_t)((queue->head + 1U) % BSP_FDCAN_RX_QUEUE_DEPTH);
     if (next == queue->tail) {
         queue->overflow_count++;
         MT_LOG(MT_CAN_DROP, 0U, frame->id, queue == &fdcan1_rx_queue ? 1U : 2U);
-        return;
+        return false;
     }
 
 #if MOTOR_TIMING_TRACE
@@ -60,6 +62,9 @@ static void fdcan_queue_push_from_isr(BspFdcanRxQueue *queue,
     queue->frames[queue->head] = *frame;
     __DMB();
     queue->head = next;
+    uint32_t used = (next + BSP_FDCAN_RX_QUEUE_DEPTH - queue->tail) % BSP_FDCAN_RX_QUEUE_DEPTH;
+    if (used > queue->peak) queue->peak = used;
+    return true;
 }
 
 static uint8_t fdcan_queue_pop(BspFdcanRxQueue *queue, uint16_t *id, uint8_t *buf, uint32_t *received_ms)
@@ -69,6 +74,7 @@ static uint8_t fdcan_queue_pop(BspFdcanRxQueue *queue, uint16_t *id, uint8_t *bu
         return 0U;
     }
 
+    __DMB();
     BspFdcanFrame frame = queue->frames[tail];
 #if MOTOR_TIMING_TRACE
     if (queue == &fdcan1_rx_queue) {
@@ -110,7 +116,8 @@ void bsp_can_filter_start(void)
 	HAL_FDCAN_ConfigGlobalFilter(&hfdcan1, FDCAN_REJECT, FDCAN_REJECT, FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE);
 	HAL_FDCAN_ConfigFifoWatermark(&hfdcan1, FDCAN_CFG_RX_FIFO0, 1);
 	HAL_FDCAN_Start(&hfdcan1);
-	HAL_FDCAN_ActivateNotification(&hfdcan1, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0);
+	HAL_FDCAN_ActivateNotification(&hfdcan1, FDCAN_IT_RX_FIFO0_NEW_MESSAGE |
+        FDCAN_IT_RX_FIFO0_MESSAGE_LOST, 0);
 
 	/* FDCAN2: 接收所有标准ID */
 	fdcan_filter.FilterIndex = 0;
@@ -160,16 +167,18 @@ uint8_t fdcanx_send_data(FDCAN_HandleTypeDef *hfdcan, uint16_t id, uint8_t *data
 **/
 uint8_t fdcanx_receive(FDCAN_HandleTypeDef *hfdcan, uint16_t *rec_id, uint8_t *buf)
 {
-	FDCAN_RxHeaderTypeDef pRxHeader;
-	uint8_t len = 0;
-
-	if(HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &pRxHeader, buf) == HAL_OK)
-	{
-		*rec_id = pRxHeader.Identifier;
-			len = fdcan_length_from_dlc(pRxHeader.DataLength);
-		return len;
-	}
-	return 0;
+    /* HAL copies DLCtoBytes[dlc] before returning the header. The caller's
+     * classic CAN payload holds only eight bytes. Never truncate into it. */
+    FDCAN_RxHeaderTypeDef header;
+    uint8_t payload[64];
+    if (HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &header, payload) != HAL_OK ||
+        header.IdType != FDCAN_STANDARD_ID || header.RxFrameType != FDCAN_DATA_FRAME ||
+        header.FDFormat != FDCAN_CLASSIC_CAN) return 0U;
+    uint8_t len = fdcan_length_from_dlc(header.DataLength);
+    if (!len) return 0U;
+    *rec_id = (uint16_t)header.Identifier;
+    memcpy(buf, payload, len);
+    return len;
 }
 
 /**
@@ -254,22 +263,44 @@ uint32_t fdcan2_get_rx_overflow_count(void)
     return fdcan2_rx_queue.overflow_count;
 }
 
-static void fdcan1_rx_callback(void)
+void fdcan1_get_rx_stats(BspFdcanRxStats *stats)
 {
-	BspFdcanFrame frame = {0};
-	frame.received_ms = HAL_GetTick();
-	frame.len = fdcanx_receive(&hfdcan1, &frame.id, frame.data);
-	if(frame.len > 0U)
-	{
-		fdcan_queue_push_from_isr(&fdcan1_rx_queue, &frame);
-		/* 通知注册的接收任务 */
-		BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-		if(fdcan1_rx_task_handle != NULL)
-		{
-			vTaskNotifyGiveFromISR(fdcan1_rx_task_handle, &xHigherPriorityTaskWoken);
-			portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
-		}
-	}
+    taskENTER_CRITICAL();
+    stats->fifo_lost_events = fdcan1_lost_events;
+    stats->software_overflows = fdcan1_rx_queue.overflow_count;
+    stats->fifo_peak = fdcan1_fifo_peak;
+    stats->queue_peak = fdcan1_rx_queue.peak;
+    stats->invalid_frames = fdcan1_invalid_frames;
+    taskEXIT_CRITICAL();
+}
+
+static void fdcan1_rx_callback(uint32_t flags)
+{
+    /* HAL clears RF0N before dispatch. Drain the entry watermark only,
+     * leaving arrivals during the copy for their own pending interrupt. */
+    uint32_t count = HAL_FDCAN_GetRxFifoFillLevel(&hfdcan1, FDCAN_RX_FIFO0);
+    if (flags & FDCAN_IT_RX_FIFO0_MESSAGE_LOST) {
+        fdcan1_lost_events++;
+        MT_LOG(MT_RX_LOST, 0U, count, fdcan1_lost_events);
+    }
+    if (count > hfdcan1.Init.RxFifo0ElmtsNbr) count = hfdcan1.Init.RxFifo0ElmtsNbr;
+    if (count > fdcan1_fifo_peak) fdcan1_fifo_peak = count;
+    bool queued = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        BspFdcanFrame frame = {0};
+        frame.received_ms = HAL_GetTick();
+        frame.len = fdcanx_receive(&hfdcan1, &frame.id, frame.data);
+        if (frame.len == 0U) {
+            fdcan1_invalid_frames++;
+            continue;
+        }
+        if (fdcan_queue_push_from_isr(&fdcan1_rx_queue, &frame)) queued = true;
+    }
+    if (queued && fdcan1_rx_task_handle != NULL) {
+        BaseType_t woken = pdFALSE;
+        vTaskNotifyGiveFromISR(fdcan1_rx_task_handle, &woken);
+        portYIELD_FROM_ISR(woken);
+    }
 }
 
 static void fdcan2_rx_callback(void)
@@ -294,7 +325,7 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 {
     if(hfdcan == &hfdcan1)
 	{
-		fdcan1_rx_callback();
+		fdcan1_rx_callback(RxFifo0ITs);
 	}
 	else if(hfdcan == &hfdcan2)
 	{

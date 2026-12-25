@@ -1,7 +1,11 @@
 #ifndef HOST_MAIN_H
 #define HOST_MAIN_H
 #include <stdint.h>
-typedef struct { int unused; } FDCAN_HandleTypeDef;
+typedef struct { uint32_t TXBRP; } HostCanRegisters;
+typedef struct {
+    struct { uint32_t TxFifoQueueElmtsNbr, RxFifo0ElmtsNbr; } Init;
+    HostCanRegisters *Instance;
+} FDCAN_HandleTypeDef;
 typedef struct { uint32_t CR, SR, DR, HTCR; } HostRng;
 extern HostRng host_rng;
 #define RNG (&host_rng)
