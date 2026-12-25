@@ -37,6 +37,9 @@ cmake --build build/Debug --target clean
 `Performance` 用 GCC 和 `RelWithDebInfo`，保持有限值检查，不更改已生成的
 `libmicroros.a`。启动在 MPU 和 HAL 初始化后、外设和调度器启动前调用
 CMSIS 的 `SCB_EnableICache()`。项目所用 CMSIS 会先失效指令缓存并执行屏障。
+
+USB CDC 收发环在开启优化且未选择尺寸优先时使用独立的[分块复制](./ros2-freertos-performance#usb-tx-replay)。
+当前 Debug、Release 继续使用动态长度 `memcpy`。不替换全局 libc。
 数据缓存、DMA、时钟、内存布局与任务优先级保持原配置。可用
 `cmake --preset Performance -B build/PerformanceNoICache -DSTM32_ICACHE=OFF`
 隔离指令缓存的影响。再次配置对照组时仍须显式传入 OFF。

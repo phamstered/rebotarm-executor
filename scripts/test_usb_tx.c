@@ -3,6 +3,8 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "microros_usb_tx.h"
 
 static uint8_t bytes[USB_TX_BUFFER_SIZE], input[USB_TX_BUFFER_SIZE];
@@ -12,6 +14,33 @@ static size_t produced, consumed;
 static uint8_t pattern(size_t offset)
 {
     return (uint8_t)(offset * 37U + (offset >> 8));
+}
+
+/* The ISR, RX reader and TX writer share this exact operation. End each
+ * allocation at the span boundary so sanitizers also catch tail overreads. */
+static void check_copy(size_t len, size_t from, size_t to)
+{
+    uint8_t *src = malloc(from + len);
+    uint8_t *dst = malloc(to + len);
+    assert(src && dst);
+    for (size_t i = 0; i < from + len; ++i) src[i] = pattern(i);
+    memset(dst, 0xa5, to + len);
+    microros_usb_copy(dst + to, src + from, len);
+    for (size_t i = 0; i < to; ++i) assert(dst[i] == 0xa5);
+    for (size_t i = 0; i < len; ++i) assert(dst[to + i] == pattern(from + i));
+    free(src);
+    free(dst);
+}
+
+static void test_copy_edges(void)
+{
+    for (size_t from = 1; from <= 8; ++from) {
+        for (size_t to = 1; to <= 8; ++to) {
+            for (size_t n = 0; n <= USB_TX_CHUNK_SIZE; ++n) check_copy(n, from, to);
+            check_copy(8191, from, to);
+            check_copy(USB_TX_BUFFER_SIZE - 1U, from, to);
+        }
+    }
 }
 
 static size_t push(size_t count, bool *notify)
@@ -170,6 +199,7 @@ int main(int argc, char **argv)
         return 0;
     }
     assert(argc == 1);
+    test_copy_edges();
     test_capacity_and_retry();
     test_drain_during_copy();
     test_burst();

@@ -6,7 +6,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <string.h>
+#include "microros_usb_copy.h"
 
 #define USB_TX_BUFFER_SIZE 16384U
 #define USB_TX_CHUNK_SIZE 512U
@@ -42,8 +42,8 @@ static inline size_t microros_tx_push(MicrorosUsbTx *tx, const uint8_t *src,
 
     size_t first = USB_TX_BUFFER_SIZE - tail;
     if (first > len) first = len;
-    memcpy(tx->bytes + tail, src, first);
-    if (first < len) memcpy(tx->bytes, src + first, len - first);
+    microros_usb_copy(tx->bytes + tail, src, first);
+    if (first < len) microros_usb_copy(tx->bytes, src + first, len - first);
     *notify = microros_tx_publish(tx, tail, len);
     return used + len;
 }
