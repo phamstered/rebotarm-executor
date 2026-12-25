@@ -14,6 +14,10 @@ best-effort QoS，`/stm32/motor_control` 使用默认可靠服务 QoS。关节�
 | 5 / `0x20` | `joint6` | `0x06` | `0x16` |
 | 6 / `0x40` | `gripper_finger_left_joint` | `0x07` | `0x17` |
 
+运行时仅在反馈 ID 处于 `0x11..0x17` 时按其与 `0x11` 的差值定位轴。
+`enabled_joint_mask` 根据电机状态反馈逐轴更新，收到使能或停机请求本身不会改写掩码。
+掩码为零仍须另查 `disabled_verified`、故障和反馈新鲜度。
+
 ## Topic 总览
 
 方向均以 STM32 节点为参照。

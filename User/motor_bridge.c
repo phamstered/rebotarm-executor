@@ -38,9 +38,12 @@ static const uint16_t motor_ids[MOTOR_BRIDGE_JOINT_COUNT] = {
     0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U
 };
 
-static const uint16_t feedback_ids[MOTOR_BRIDGE_JOINT_COUNT] = {
-    0x11U, 0x12U, 0x13U, 0x14U, 0x15U, 0x16U, 0x17U
-};
+#define FIRST_FEEDBACK_ID 0x11U
+
+static uint16_t feedback_id(uint32_t axis)
+{
+    return (uint16_t)(FIRST_FEEDBACK_ID + axis);
+}
 
 /* MIT fields are normalized integers on the wire.  These ranges must match
  * the model-specific ranges used by the motor firmware; they are not command
@@ -100,7 +103,7 @@ typedef struct {
     MotorBridgeSnapshot snapshot;
     uint32_t last_command_ms;
     bool have_command;
-    bool motor_enabled[MOTOR_BRIDGE_JOINT_COUNT];
+    uint32_t enabled_joint_mask;
     bool enable_pending[MOTOR_BRIDGE_JOINT_COUNT];
     bool communication_loss_latched;
     bool drive_fault_latched;
@@ -257,12 +260,23 @@ static bool sequence_is_newer(uint32_t candidate, uint32_t current)
     return (int32_t)(candidate - current) > 0;
 }
 
+/* Only observed drive status changes this mask. Queuing DISABLE cannot clear it. */
+static void record_drive_status(uint32_t axis, uint8_t status)
+{
+    uint32_t bit = 1U << axis;
+    state.drive_status[axis] = status;
+    if (status == DAMIAO_STATUS_ENABLED) state.enabled_joint_mask |= bit;
+    else state.enabled_joint_mask &= ~bit;
+}
+
+static bool motor_enabled(uint32_t axis)
+{
+    return (state.enabled_joint_mask & (1U << axis)) != 0U;
+}
+
 static bool any_motor_enabled(void)
 {
-    for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
-        if (state.motor_enabled[i]) return true;
-    }
-    return false;
+    return state.enabled_joint_mask != 0U;
 }
 
 static uint16_t validate_command(const MotorBridgeCommand *command)
@@ -620,7 +634,7 @@ static int bench_read_register(uint8_t rid, uint32_t *value, void *context)
     while ((uint32_t)(HAL_GetTick() - started) < 100U) {
         uint16_t can_id;
         if (protocol_recv(&can_id, data, 5U, NULL) == 0 &&
-            can_id == feedback_ids[6] && damiao_is_register_reply(data) &&
+            can_id == feedback_id(6U) && damiao_is_register_reply(data) &&
             data[0] == motor_ids[6] && data[1] == 0U && data[3] == rid) {
             memcpy(value, data + 4, sizeof(*value));
             return DAMIAO_ERR_OK;
@@ -815,7 +829,7 @@ void motor_bridge_init(void)
     if (!initialize_disabled_outputs(100U)) return;
 
     for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
-        damiao_motor_state_init(&motor_state[i], motor_ids[i], feedback_ids[i],
+        damiao_motor_state_init(&motor_state[i], motor_ids[i], feedback_id(i),
                                 &motor_limits[i]);
         DamiaoModeSwitchCtx mode_ctx = make_mode_context(i);
         if (damiao_motor_request_feedback_state(&motor_state[i], &mode_ctx,
@@ -834,9 +848,7 @@ void motor_bridge_init(void)
         state.snapshot.effort[i] = motor_state[i].last_feedback.torq;
         state.snapshot.last_feedback_ms[i] = HAL_GetTick();
         state.feedback_valid_mask |= (1UL << i);
-        state.drive_status[i] = motor_state[i].last_feedback.status_code;
-        state.motor_enabled[i] =
-            motor_state[i].last_feedback.status_code == DAMIAO_STATUS_ENABLED;
+        record_drive_status(i, motor_state[i].last_feedback.status_code);
         state.last_feedback_request_ms[i] = HAL_GetTick();
     }
 #if MOTOR_BENCH_JOINT7_POSVEL
@@ -1054,9 +1066,7 @@ void motor_bridge_get_control_snapshot(MotorControlSnapshot *snapshot)
     if (!state.using_v2 && state.using_masked_mit && state.snapshot.mode != MOTOR_MODE_DISABLE)
         snapshot->control.selected_joint_mask = state.mit_joint_mask;
     snapshot->disabled_verified = disabled_proven(HAL_GetTick());
-    snapshot->enabled_joint_mask = 0;
-    for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i)
-        if (state.motor_enabled[i]) snapshot->enabled_joint_mask |= 1U << i;
+    snapshot->enabled_joint_mask = state.enabled_joint_mask;
     snapshot->last_command_sequence = state.snapshot.last_command_sequence;
     snapshot->mode = state.snapshot.mode;
     snapshot->fault_code = state.communication_loss_latched ? MOTOR_FAULT_COMMAND_LOSS_LATCHED : drive_fault_code();
@@ -1173,65 +1183,64 @@ static uint32_t consume_feedback(uint32_t now_ms)
 #if MOTOR_BENCH_JOINT7_POSVEL
         bench_trace_can(MOTOR_BENCH_TRACE_RX, can_id, data, received_ms);
 #endif
-        for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
-            if (can_id == feedback_ids[i]) {
-                if (damiao_is_register_reply(data) || damiao_is_register_write_ack(data)) {
+        /* The wire contract assigns 0x11..0x17 in joint order. Unsigned
+         * subtraction also rejects identifiers below the first feedback ID. */
+        uint32_t i = (uint32_t)can_id - FIRST_FEEDBACK_ID;
+        if (i >= MOTOR_BRIDGE_JOINT_COUNT) continue;
+        uint8_t marker = damiao_register_marker(data);
+        if (marker) {
 #if MOTOR_BENCH_JOINT7_POSVEL
-                    if (i == 6U)
-                        motor_bench_profile_reply(&motor_bench_profile, can_id, data, received_ms, now_ms);
+            if (i == 6U)
+                motor_bench_profile_reply(&motor_bench_profile, can_id, data, received_ms, now_ms);
 #endif
-                    if (data[0] == motor_ids[i] && data[1] == 0U) {
-                        uint32_t value; memcpy(&value, data + 4, sizeof(value));
-                        motor_v2_register_reply(&state.control, (uint8_t)i, data[3],
-                            damiao_is_register_write_ack(data), value, received_ms, now_ms);
-                        precise_seed_reply((uint8_t)i, data[3], damiao_is_register_write_ack(data),
-                                           value, received_ms, now_ms);
-                    }
-                    break;
-                }
-                DamiaoFeedback feedback;
-                damiao_decode_sensor_feedback(data, &motor_limits[i], &feedback);
-#if MOTOR_TRACK_SMOOTHING
-                /* An off/on pair may arrive between two control deadlines. */
-                if ((state.track.selected & (1U << i)) &&
-                    (feedback.status_code != DAMIAO_STATUS_ENABLED ||
-                     received_ms - state.received_feedback_ms[i] > FEEDBACK_TIMEOUT_MS)) {
-                    reset_track();
-                }
-#endif
-                state.snapshot.position[i] = feedback.pos;
-                state.snapshot.velocity[i] = feedback.vel;
-                state.snapshot.effort[i] = feedback.torq;
-                state.snapshot.last_feedback_ms[i] = received_ms;
-                state.received_feedback_ms[i] = received_ms;
-#if MOTOR_TIMING_TRACE
-                decoded_at[i] = motor_timing_stamp();
-                decoded_mask |= 1U << i;
-                MT_LOG(MT_FEEDBACK, 0U, i, received_ms);
-#endif
-                bool finite = isfinite(feedback.pos) &&
-                    isfinite(feedback.vel) && isfinite(feedback.torq);
-#if MOTOR_COMPACT_FEEDBACK
-                state.observed_feedback_mask |= 1U << i;
-#endif
-                if (finite) state.feedback_valid_mask |= (1UL << i);
-                else state.feedback_valid_mask &= ~(1UL << i);
-                state.drive_status[i] = feedback.status_code;
-                state.motor_enabled[i] =
-                    feedback.status_code == DAMIAO_STATUS_ENABLED;
-                if (!finite) {
-                    state.snapshot.fault_code = MOTOR_FAULT_FEEDBACK_TIMEOUT;
-                    set_mode(MOTOR_MODE_DISABLE);
-                } else if (feedback.status_code >= DAMIAO_STATUS_OVER_VOLTAGE) {
-                    state.drive_fault_latched = true;
-                    state.snapshot.fault_code = MOTOR_FAULT_DRIVE;
-                    /* Keep an explicit recovery pending while the old fault clears.
-                     * Every other path still cancels configuration and disables. */
-                    if (!(state.control.switching && state.control.last_request.action == MV2_RECOVER &&
-                          state.snapshot.mode == MOTOR_MODE_DISABLE)) set_mode(MOTOR_MODE_DISABLE);
-                }
-                break;
+            if (data[0] == motor_ids[i] && data[1] == 0U) {
+                uint32_t value;
+                memcpy(&value, data + 4, sizeof(value));
+                bool write_ack = marker == DAMIAO_REG_WRITE_MARKER;
+                motor_v2_register_reply(&state.control, (uint8_t)i, data[3], write_ack,
+                                        value, received_ms, now_ms);
+                precise_seed_reply((uint8_t)i, data[3], write_ack, value, received_ms, now_ms);
             }
+            continue;
+        }
+        DamiaoFeedback feedback;
+        damiao_decode_sensor_feedback(data, &motor_limits[i], &feedback);
+#if MOTOR_TRACK_SMOOTHING
+        /* An off/on pair may arrive between two control deadlines. */
+        if ((state.track.selected & (1U << i)) &&
+            (feedback.status_code != DAMIAO_STATUS_ENABLED ||
+             received_ms - state.received_feedback_ms[i] > FEEDBACK_TIMEOUT_MS)) {
+            reset_track();
+        }
+#endif
+        state.snapshot.position[i] = feedback.pos;
+        state.snapshot.velocity[i] = feedback.vel;
+        state.snapshot.effort[i] = feedback.torq;
+        state.snapshot.last_feedback_ms[i] = received_ms;
+        state.received_feedback_ms[i] = received_ms;
+#if MOTOR_TIMING_TRACE
+        decoded_at[i] = motor_timing_stamp();
+        decoded_mask |= 1U << i;
+        MT_LOG(MT_FEEDBACK, 0U, i, received_ms);
+#endif
+        bool finite = isfinite(feedback.pos) &&
+            isfinite(feedback.vel) && isfinite(feedback.torq);
+#if MOTOR_COMPACT_FEEDBACK
+        state.observed_feedback_mask |= 1U << i;
+#endif
+        if (finite) state.feedback_valid_mask |= (1UL << i);
+        else state.feedback_valid_mask &= ~(1UL << i);
+        record_drive_status(i, feedback.status_code);
+        if (!finite) {
+            state.snapshot.fault_code = MOTOR_FAULT_FEEDBACK_TIMEOUT;
+            set_mode(MOTOR_MODE_DISABLE);
+        } else if (feedback.status_code >= DAMIAO_STATUS_OVER_VOLTAGE) {
+            state.drive_fault_latched = true;
+            state.snapshot.fault_code = MOTOR_FAULT_DRIVE;
+            /* Keep an explicit recovery pending while the old fault clears.
+             * Every other path still cancels configuration and disables. */
+            if (!(state.control.switching && state.control.last_request.action == MV2_RECOVER &&
+                  state.snapshot.mode == MOTOR_MODE_DISABLE)) set_mode(MOTOR_MODE_DISABLE);
         }
     }
     state.snapshot.feedback_valid =
@@ -1417,7 +1426,7 @@ static void control_step_locked(uint32_t now_ms)
 
     for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
         /* A disabled Damiao drive does not stream feedback autonomously. */
-        if (!state.motor_enabled[i] &&
+        if (!motor_enabled(i) &&
             (uint32_t)(now_ms - state.last_feedback_request_ms[i]) >=
                 DISABLED_FEEDBACK_REQUEST_MS) {
             /* Retry unsent polls next tick. Never advance their freshness
@@ -1478,10 +1487,8 @@ static void control_step_locked(uint32_t now_ms)
             }
         }
 #endif
-        for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i) {
-            if (!(state.command_v2.active_joint_mask & (1U << i)) && state.motor_enabled[i]) {
-                set_mode(MOTOR_MODE_DISABLE); (void)send_disable(); return;
-            }
+        if (state.enabled_joint_mask & ~state.command_v2.active_joint_mask) {
+            set_mode(MOTOR_MODE_DISABLE); (void)send_disable(); return;
         }
         if (!precise_seed_step(now_ms)) return;
     }
@@ -1506,7 +1513,7 @@ static void control_step_locked(uint32_t now_ms)
     uint32_t enable_count = 0U;
     for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
         if (!(selected & (1U << i))) {
-            if (state.motor_enabled[i]) {
+            if (motor_enabled(i)) {
                 /* Unexpected output on an unselected axis stops the whole
                  * transaction; use the same FIFO-aware unknown-mode queue. */
                 set_mode(MOTOR_MODE_DISABLE);
@@ -1516,7 +1523,7 @@ static void control_step_locked(uint32_t now_ms)
             state.enable_pending[i] = false;
             continue;
         }
-        if (!state.motor_enabled[i]) {
+        if (!motor_enabled(i)) {
             all_enabled = false;
             if (!state.enable_pending[i]) {
                 state.enable_pending[i] = true;
@@ -1664,14 +1671,16 @@ void motor_bridge_service_events(uint32_t now_ms)
      * A newly reported fault or unexpected enabled axis may only stop. */
     uint32_t selected = state.using_v2 ? state.command_v2.active_joint_mask : state.mit_joint_mask;
     if (!state.have_command || state.snapshot.mode == MOTOR_MODE_DISABLE) selected = 0U;
-    for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i) {
-        if (state.motor_enabled[i] && !(selected & (1U << i))) {
-            if (state.snapshot.mode != MOTOR_MODE_DISABLE) set_mode(MOTOR_MODE_DISABLE);
-            else if (!state.disable_pending && !state.disable_tx_wait &&
-                     (int32_t)(state.received_feedback_ms[i] - state.disable_ms) > 0) {
+    uint32_t unexpected = state.enabled_joint_mask & ~selected;
+    if (unexpected && state.snapshot.mode != MOTOR_MODE_DISABLE) {
+        set_mode(MOTOR_MODE_DISABLE);
+    } else if (unexpected && !state.disable_pending && !state.disable_tx_wait) {
+        for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i) {
+            if ((unexpected & (1U << i)) &&
+                (int32_t)(state.received_feedback_ms[i] - state.disable_ms) > 0) {
                 request_disable();
+                break;
             }
-            if (state.disable_pending || state.disable_tx_wait) break;
         }
     }
     if (state.disable_pending && !stop_attempted) (void)send_disable();

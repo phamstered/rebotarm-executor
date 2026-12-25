@@ -109,6 +109,34 @@ awk -F, '$4=="usb_tx_queue"{print $6,$7+0}' events.csv | /tmp/usb-tx-test --repl
 
 ### 2. P2 反馈与停机
 
+#### 七轴反馈的 ARM 指令对照
+
+在相同的 GCC 9.3.1、七轴 Performance、标准反馈、关闭 DWT 条件下，比较 `8f77266` 与
+按 ID 直接定位、单次载荷复制及实测使能掩码优化后的 ELF。用 Unicorn 执行
+`motor_bridge_service_events`，跳过 `vTaskSuspendAll` 和 `xTaskResumeAll` 两个内核函数。
+表中为执行的 Thumb 指令数。缓存、等待周期、外设和任务切换仍需上板计时。
+
+| 模拟输入 | 优化前 | 优化后 |
+|---|---:|---:|
+| 单个 DISABLED 反馈，轴 1 至 7 | 341～377 | 238 |
+| 七轴各一帧 DISABLED | 1,757 | 1,210 |
+| TRACK 下七轴各一帧 ENABLED | 1,772 | 1,206 |
+| 15 帧反馈跨队尾 | 3,589 | 2,482 |
+| 15 帧无关 ID | 2,140 | 922 |
+
+复测时分别保留新旧构建的带符号 ELF，使用同一组选项。脚本依赖仅供离线分析，已在脚本头固定版本。
+
+```bash
+./scripts/flash.sh --performance --posvel-seven --build-only
+uv run --no-project scripts/benchmark_fdcan_rx.py before.elf build/PosVelSevenPerformance/rebotarm_executor.elf > rx.csv
+```
+
+脚本也可只传一份 ELF。共 140 组输入，含 128 种使能掩码、短帧、混合寄存器回复和环回绕。
+多份 ELF 会把旧布尔数组统一为使能掩码后逐字节对照电机桥状态。主机 C 用例另验 2,048 个标准 ID、
+65,536 组标记字段和 32,512 组 MIT/V2 使能与选轴组合。
+
+#### 接收与停机调度
+
 - [原始实现](https://github.com/phamstered/rebotarm-executor/blob/72a1814/User/bsp_fdcan.c#L240-L286)每次中断只取一帧。当前 FDCAN1 按入口水位最多搬运 8 帧，软件环可用 15 帧。中断合并通知，记录 FIFO 丢失标志、环溢出和峰值。短帧和无关 ID 不阻断后续有效回复。详见 [FDCAN 集成](./fdcan-integration)。
 - 电机任务等待 RX、STOP、[停机发送 FIFO 排空提示](./fdcan-integration#fdcan1-停机排空)或下个控制截止时间。每次最多消费 15 帧，普通事件不推进使能、寄存器轮询或目标发送。异常反馈可触发 STOP。同一毫秒超过 12 次事件唤醒时优先处理待发 STOP，然后让出一个 tick，累计 `motor_event_throttles`。维护仍由相同任务独占队列。
 - `scripts/test_motor_stop_fifo.c` 模拟无 RX、每帧固定 125 µs、调度开销为零，扫描下一截止时刻相距 1～4000 µs 的每个相位。以任务观察到发送排空为终点，7 帧最坏时间从仅靠期限的 4874 µs 降到 875 µs，14 帧从 8749 µs 降到 1750 µs。该模型只隔离软件等待。实机须分别验证 `stop_wait`、线上传输和七轴停机证明，禁止用模型数值推算停止距离。

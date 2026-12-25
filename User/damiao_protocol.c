@@ -202,17 +202,12 @@ void damiao_decode_sensor_feedback(const uint8_t *data, const DamiaoLimits *limi
  * Register Reply Decoding
  *===========================================================================*/
 
-static bool is_register_frame(const uint8_t *data, uint8_t marker) {
-    /* Check: data[1] <= 0x0F, data[2] == marker, and we have a valid register */
-    return (data[1] <= 0x0F) && (data[2] == marker);
-}
-
 bool damiao_is_register_reply(const uint8_t *data) {
-    return is_register_frame(data, DAMIAO_REG_READ_MARKER);
+    return damiao_register_marker(data) == DAMIAO_REG_READ_MARKER;
 }
 
 bool damiao_is_register_write_ack(const uint8_t *data) {
-    return is_register_frame(data, DAMIAO_REG_WRITE_MARKER);
+    return damiao_register_marker(data) == DAMIAO_REG_WRITE_MARKER;
 }
 
 bool damiao_decode_register_value(const uint8_t *data, DamiaoRegisterValue *rv) {
