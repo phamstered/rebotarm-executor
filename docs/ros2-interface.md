@@ -363,8 +363,9 @@ ros2 topic pub --once /stm32/zero_position/set std_msgs/msg/UInt32 '{data: 1}'
 丢失 500 ms 锁存 fault 11 的电机安全策略。
 
 固件直接编译 `USB_DEVICE/App/microros_usb_transport.c`。可选 `MOTOR_TIMING_TRACE` 的[本地采集](./ros2-freertos-performance)不新增话题或诊断字段。USB CDC 使用异步传输。micro-ROS `write()` 将完整字节流复制到 RAM_D2 中的
-16 KiB TX 环形队列后立即返回；独立 `usbTx` 任务以最多 512 字节一批提交 CDC，
-发送完成中断通过 FreeRTOS semaphore 唤醒该任务。OTG HS IRQ 使用可调用
+16 KiB TX 环形队列后立即返回。写端发布分片后复查读指针，若读端已到达本段起点就立即通知。
+有积压时后续分片共用已有唤醒，独立 `usbTx` 任务每批最多提交 512 字节给 CDC。
+每次收到发送完成中断的信号量后才释放该段空间并复查队列。OTG HS IRQ 使用可调用
 `FromISR` API 的优先级 5。RX 环形队列为 8 KiB，留一个空字节。ISR 整包入队后在空转非空时通知，无法容纳则整包拒收并计数。
 零超时空读直接返回，正超时复查队列并按剩余 RTOS tick 等待，接收令牌不能重新开始超时。
 会话外开始发现前丢弃旧 RX 字节，活动会话中的 ping、校时不重置队列。发布周期为 4 ms（250 Hz 目标），
@@ -398,7 +399,7 @@ ros2 topic pub --once /stm32/zero_position/set std_msgs/msg/UInt32 '{data: 1}'
 - USB overflow/write timeout 或 session generation 持续增长，说明仍存在传输层或
   Agent 稳定性问题。可用相邻两次 `joint_state_publish_count` 之差核对实际发布率。
 - `usb_tx_overflow_count` 表示 16 KiB TX 队列无法容纳完整 XRCE 写入的次数；正常为
-  0。`usb_tx_high_water_mark` 用于核对最坏积压量，必须始终小于 16383。
+  0。`usb_tx_high_water_mark` 是按写入前队深加本次长度计算的保守峰值，最多 16383 字节，环中预留一个空字节。
 - `max_joint_state_publish_gap_ms` 是启动以来两次成功关节反馈发布之间的最大
   本地间隔；在上位机使用 100 ms timeout 时应始终显著小于 100。
 

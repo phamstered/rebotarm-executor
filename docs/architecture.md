@@ -44,7 +44,7 @@ CubeMX 生成文件中的手工修改必须落在 `/* USER CODE BEGIN ... */` �
 |---|---|---|
 | `motorControl` | Realtime | FDCAN1 RX 或 STOP 事件唤醒，4 ms 绝对周期下发运动帧，跳过超期周期，零点维护后重定基准 |
 | `safety` | High | 每 10 ms 检查反馈、租约和命令超时 |
-| `usbTx` | AboveNormal | 等待发送队列和 USB 完成通知 |
+| `usbTx` | AboveNormal | 空队列等首段通知，积压时按 USB 完成事件连续发送，每批最多 512 B |
 | `microros` | Normal | RX 事件或最近截止时间唤醒，同一任务执行订阅、服务、4 ms 发布定时器、探测、校时和会话重建 |
 
 可选 [TRACK 平滑](./ros2-interface#track-位置平滑)在同一电机任务、使能及所有准入检查后、CAN 编码前执行，复用 4 ms 节拍。开启时还会在 TRACK 发帧路径重查原有看门狗。可选[紧凑反馈](./ros2-interface#紧凑反馈)在同一 micro-ROS 定时器内替换高频消息，ROS 2 控制栈在 Jetson 还原原始 JointState。两个功能独立，默认关闭。没有新增 RTOS 任务或 ROS 发布者。

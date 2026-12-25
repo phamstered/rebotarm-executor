@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Adapted for this board from micro_ros_stm32cubemx_utils at a010c23,
  * extra_sources/microros_transports/usb_cdc_transport.c. See LICENSE and
- * NOTICE in the pinned submodule. Local changes include DWT hooks and event-driven RX.
+ * NOTICE in the pinned submodule. Local changes include DWT hooks and event-driven RX/TX.
  */
 #include "motor_timing.h"
 #include <rmw_microros/rmw_microros.h>
@@ -12,6 +12,7 @@
 #include "task.h"
 #include "semphr.h"
 #include "microros_usb_rx.h"
+#include "microros_usb_tx.h"
 #include "microros_usb_transport.h"
 #include "usbd_cdc_if.h"
 #include "usbd_cdc.h"
@@ -36,8 +37,6 @@ static int8_t CDC_Receive_HS(uint8_t* Buf, uint32_t *Len);
 static uint8_t line_coding[7] = {0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08};
 
 // --- micro-ROS Transports ---
-#define USB_TX_BUFFER_SIZE 16384U
-#define USB_TX_CHUNK_SIZE 512U
 #define USB_TX_COMPLETE_TIMEOUT_MS 100U
 #define USB_TX_TASK_STACK_WORDS 512U
 
@@ -55,26 +54,20 @@ static SemaphoreHandle_t tx_data_semaphore;
 static SemaphoreHandle_t tx_complete_semaphore;
 static TaskHandle_t tx_task_handle;
 static MicrorosUsbRx rx = {.bytes = storage_buffer};
-static volatile size_t tx_head;
-static volatile size_t tx_tail;
+static MicrorosUsbTx tx = {.bytes = tx_buffer};
 volatile uint32_t g_usb_rx_overflow_count = 0;
 volatile uint32_t g_usb_write_timeout_count = 0;
 volatile uint32_t g_usb_tx_overflow_count = 0;
 volatile uint32_t g_usb_tx_high_water_mark = 0;
 static bool initialized = false;
 
-static size_t ring_used(size_t head, size_t tail, size_t capacity)
-{
-    return (tail >= head) ? (tail - head) : (capacity - head + tail);
-}
-
 static void usb_tx_task(void *argument)
 {
     (void)argument;
     for (;;) {
-        size_t head = tx_head;
-        size_t tail = tx_tail;
-        if (head == tail) {
+        uint8_t *data;
+        size_t contiguous = microros_tx_peek(&tx, &data);
+        if (contiguous == 0U) {
             (void)xSemaphoreTake(tx_data_semaphore, portMAX_DELAY);
             continue;
         }
@@ -83,13 +76,8 @@ static void usb_tx_task(void *argument)
             continue;
         }
 
-        size_t contiguous = (tail > head) ? (tail - head) :
-            (USB_TX_BUFFER_SIZE - head);
-        if (contiguous > USB_TX_CHUNK_SIZE) {
-            contiguous = USB_TX_CHUNK_SIZE;
-        }
         (void)xSemaphoreTake(tx_complete_semaphore, 0U);
-        if (CDC_Transmit_HS(&tx_buffer[head], (uint16_t)contiguous) !=
+        if (CDC_Transmit_HS(data, (uint16_t)contiguous) !=
             USBD_OK) {
             vTaskDelay(pdMS_TO_TICKS(1U));
             continue;
@@ -97,8 +85,7 @@ static void usb_tx_task(void *argument)
         if (xSemaphoreTake(tx_complete_semaphore,
                            pdMS_TO_TICKS(USB_TX_COMPLETE_TIMEOUT_MS)) ==
             pdTRUE) {
-            __DMB();
-            tx_head = (head + contiguous) % USB_TX_BUFFER_SIZE;
+            microros_tx_complete(&tx, contiguous);
         } else {
             g_usb_write_timeout_count++;
             vTaskDelay(pdMS_TO_TICKS(1U));
@@ -172,8 +159,8 @@ bool cubemx_transport_open(struct uxrCustomTransport * transport){
         rx.head = rx.tail = 0U;
         rx.ready = xSemaphoreCreateBinaryStatic(&rx.storage);
         if (!rx.ready) return false;
-        tx_head = 0U;
-        tx_tail = 0U;
+        atomic_init(&tx.head, 0U);
+        atomic_init(&tx.tail, 0U);
         tx_data_semaphore = xSemaphoreCreateBinaryStatic(
             &tx_data_semaphore_storage);
         tx_complete_semaphore = xSemaphoreCreateBinaryStatic(
@@ -202,46 +189,27 @@ bool cubemx_transport_close(struct uxrCustomTransport * transport){
     return true;
 }
 
-size_t cubemx_transport_write(struct uxrCustomTransport* transport, const uint8_t * buf, size_t len, uint8_t * err){
-        (void)transport;
-        if (err != NULL) {
-            *err = 0U;
-        }
-        if (buf == NULL || len == 0U || len >= USB_TX_BUFFER_SIZE ||
-            tx_data_semaphore == NULL) {
-            if (err != NULL) {
-                *err = 1U;
-            }
-            return 0;
-        }
+size_t cubemx_transport_write(struct uxrCustomTransport *transport, const uint8_t *buf,
+                              size_t len, uint8_t *err)
+{
+    (void)transport;
+    if (err) *err = 0U;
+    if (!buf || !len || len >= USB_TX_BUFFER_SIZE || !tx_data_semaphore) {
+        if (err) *err = 1U;
+        return 0U;
+    }
 
-        size_t head = tx_head;
-        size_t tail = tx_tail;
-        size_t used = ring_used(head, tail, USB_TX_BUFFER_SIZE);
-        if (len > (USB_TX_BUFFER_SIZE - used - 1U)) {
-            g_usb_tx_overflow_count++;
-            if (err != NULL) {
-                *err = 1U;
-            }
-            return 0U;
-        }
-        size_t first = USB_TX_BUFFER_SIZE - tail;
-        if (first > len) {
-            first = len;
-        }
-        memcpy(&tx_buffer[tail], buf, first);
-        if (len > first) {
-            memcpy(tx_buffer, &buf[first], len - first);
-        }
-        __DMB();
-        tx_tail = (tail + len) % USB_TX_BUFFER_SIZE;
-        used += len;
-        if (used > g_usb_tx_high_water_mark) {
-            g_usb_tx_high_water_mark = (uint32_t)used;
-        }
-        MT_LOG(MT_USB_TX_QUEUE, 0U, len, used);
-        xSemaphoreGive(tx_data_semaphore);
-        return len;
+    bool notify;
+    size_t used = microros_tx_push(&tx, buf, len, &notify);
+    if (!used) {
+        g_usb_tx_overflow_count++;
+        if (err) *err = 1U;
+        return 0U;
+    }
+    if (used > g_usb_tx_high_water_mark) g_usb_tx_high_water_mark = (uint32_t)used;
+    MT_LOG(MT_USB_TX_QUEUE, 0U, len, used);
+    if (notify) (void)xSemaphoreGive(tx_data_semaphore);
+    return len;
 }
 
 size_t cubemx_transport_read(struct uxrCustomTransport *transport, uint8_t *buf,

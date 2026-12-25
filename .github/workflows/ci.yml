@@ -52,6 +52,12 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -Iscripts/host_stubs -IUser -ICore/Inc -IUSB_DEVICE/App scripts/test_usb_rx.c -o /tmp/usb-rx-test
           /tmp/usb-rx-test
 
+      - name: USB TX bursts, wraparound and concurrent drain
+        run: |
+          cc -O2 -std=c11 -Wall -Wextra -Werror -pthread -IUSB_DEVICE/App scripts/test_usb_tx.c -o /tmp/usb-tx-test
+          python3 -c 'import subprocess; subprocess.run(["/tmp/usb-tx-test"], timeout=30, check=True)'
+          printf '42 42\n8 50\n17 25\n12 12\n' | /tmp/usb-tx-test --replay | grep -Fx 'writes=4 notifications=2 bytes=79 peak=50'
+
       - name: Clock mapping host tests
         run: |
           cc -std=c11 -Wall -Wextra -Werror -ICore/Inc scripts/test_clock_sync.c -o /tmp/clock-sync-test
