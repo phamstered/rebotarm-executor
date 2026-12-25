@@ -47,7 +47,8 @@ printf 'y\n' | docker run -i --rm -v "$PWD":/project \
 ```
 
 V2 控制、异步切换和真实停机证明见[接口文档](docs/ros2-interface.md#pos-vel-v2-control-and-runtime-configuration)。
-POS_VEL 支持掩码默认 0，须完成逐型号/固件台架验证后才可开放。[本地默认 Debug 链接占用约 94.4% DTCMRAM](docs/ros2-freertos-performance.md#本轮离线验证)，运行时栈和堆余量仍需按接口文档完成台架测量。
+POS_VEL 支持掩码默认 0，须完成逐型号/固件台架验证后才可开放。[本地默认 Debug 链接占用约 94.5% DTCMRAM](docs/ros2-freertos-performance.md#p4-构建与验证)，运行时栈和堆余量仍需按接口文档完成台架测量。
+`MOTOR_TRACK_SMOOTHING` 与 `MOTOR_COMPACT_FEEDBACK` 是独立、默认关闭的实验选项。紧凑反馈需要用上述命令重建静态库，并在 Jetson 先启动[标准消息转换器](docs/ros2-interface.md#紧凑反馈)。[分组构建和回退](docs/ros2-freertos-performance.md#p4-构建与验证)使用独立目录。`scripts/flash.sh` 会重新配置自己的构建目录，不会烧录这里的实验镜像。
 首次 joint7 验证可使用默认关闭的[受限台架构建](docs/ros2-interface.md#joint7-bench-image)，它不改变生产资格表，必须显式指定位置窗口和速度上限。
 台架镜像可经 ROS 导出只读启动参数和有界 joint7 CAN 记录，详见[诊断接口](docs/ros2-interface.md#bench-diagnostics-over-ros)。诊断不改写参数、不自动使能，发送入队记录不等于线侧完成或运动验收通过。
 台架还提供默认不执行的[临时加速度事务](docs/ros2-interface.md#bench-volatile-acceleration-profile)：仅允许 joint7 固定 ACC 参数及原值恢复，独立读回成功后才开放 POS_VEL 租约；不保存驱动 Flash。MCU 重启不等于电机参数恢复。

@@ -23,7 +23,8 @@ best-effort QoS，`/stm32/motor_control` 使用默认可靠服务 QoS。关节�
 | `/stm32/joint_commands` | 订阅 | `microros_stm32h723_bridge/msg/JointCommand` | 上位机周期发送 | 7 关节 MIT 控制命令 |
 | `/stm32/joint_commands_masked` | 订阅 | `microros_stm32h723_bridge/msg/JointCommandMasked` | 上位机周期发送 | 掩码 MIT，DISABLE 仍为全局停机 |
 | `/stm32/joint_commands_v2` | 订阅 | `microros_stm32h723_bridge/msg/JointCommandV2` | 上位机按租约周期发送 | 已验证的 POS_VEL 轴 |
-| `/stm32/joint_states` | 发布 | `sensor_msgs/msg/JointState` | 250 Hz（4 ms） | 位置、速度、估算力矩反馈 |
+| `/stm32/joint_states` | 发布 | `sensor_msgs/msg/JointState` | 250 Hz（4 ms） | 默认反馈，位置、速度、估算力矩 |
+| `/stm32/joint_states_compact` | 发布 | `microros_stm32h723_bridge/msg/CompactJointState` | 250 Hz（4 ms） | 仅紧凑构建，替代上一行 |
 | `/stm32/status` | 发布 | `microros_stm32h723_bridge/msg/HardwareStatus` | 250 Hz（4 ms） | 控制状态与故障码 |
 | `/stm32/motor_control_status` | 发布 | `microros_stm32h723_bridge/msg/MotorControlStatus` | 目标约 20 Hz，间隔至少 50 ms | 身份、驱动模式、租约与停机证明 |
 | `/stm32/zero_position/get` | 订阅 | `std_msgs/msg/UInt32` | 单次请求 | 按掩码读取输出轴零点偏置 |
@@ -121,12 +122,41 @@ FDCAN1 的发送 FIFO 有 8 个槽。关闭轴的反馈轮询只在有空位时�
 150 ms 使能超时仍从首次等待开始。STOP 优先，底层发送出错仍报告 8（CAN_TX）。
 POS_VEL 继续按每轴预载和使能两帧一起检查空间。
 
+### TRACK 位置平滑
+
+`MOTOR_TRACK_SMOOTHING=OFF` 为默认值。开启后，只处理已接纳、所有选中驱动已使能的 TRACK 帧，按轴在 4 ms 下发时计算。首次或重置后的首个位置直接使用。位置改变时，本拍使用上次提交编码的位置与新目标的中点，约束在两者之间。目标相同则直接完成，连续变化则每拍向最新目标走一半。这里的“相同”按 float32 位置判断，与序号是否更新无关。没有未来轨迹点，不外推，也不额外发帧。
+
+- MIT 仅平滑可编码范围内且 Kp 非零的位置，不改变速度、增益、前馈或编码器饱和行为。零刚度及越出编码范围的目标清除该轴历史。POS_VEL 保持经过校验的正速度上限，精确位置预载、FC 使能和实测 HOLD 原样执行。
+- HOLD、RETURN、DISABLE 不使用平滑。切换模式、启停、配置身份/所有者/租约/掩码变化、跳拍、维护、实际故障停机以及超时均丢弃旧历史。发帧前重查原有命令和反馈时效。拒收的外部命令不写入平滑器，平滑器不更新看门狗、接纳序号或租约。
+- 只有线上的 HOLD 模式触发 HOLD 锁存。受管 POS_VEL 以 TRACK 维持实测起点或末端目标时，仍遵循 TRACK 规则。恒定阶跃在首个中点后正常还需一拍，连续变目标的滞后需另测。该功能不能替代位置、速度、加速度限制或真实到位判定。
+
 ## JointState 与 HardwareStatus
 
 `/stm32/joint_states` 的 `name`、`position`、`velocity`、`effort` 均为 7 项，
 单位分别为名称、rad、rad/s、Nm；`header.frame_id="base_link"`。时间同步成功后
 使用 Agent epoch，否则时间戳保持无效/零值。velocity 和 effort 反馈使用上表中
 对应电机型号的 MIT 量程解码。
+
+### 紧凑反馈
+
+默认 `MOTOR_COMPACT_FEEDBACK=OFF`。设为 ON 时，板端只把高频 JointState 替换为 `/stm32/joint_states_compact`，使用 best effort，发布目标仍为 250 Hz。独立的 HardwareStatus、MotorControlStatus、零点 JointState、维护服务和 24 项诊断保持原样。发布者池总需求不增加。接口在 `interfaces/microros_stm32h723_bridge/msg/CompactJointState.msg`，需与 ROS 2 包同版并重建静态库。
+
+| 字段 | 约定 |
+|---|---|
+| `format_version`、`stamp`、`clock_generation` | 格式 1，时间与同次 HardwareStatus 相同。未同步时为零，时钟代次同诊断项 22 |
+| `boot_id`、`control_epoch` | 与关节快照同一临界区读取，用于匹配独立控制状态 |
+| `sequence` | 本次启动内每次尝试发布前递增，uint32 回绕跳过 0，XRCE 重连不重置 |
+| `last_command_sequence` | 同一快照内最后接纳的命令序号，不能证明 CAN 已发完或执行 |
+| `valid_joint_mask`、`age_ms[7]` | 位 i 对应轴 i。年龄从 FDCAN 中断接收到板端快照，未知或饱和为 65535。仅实际收到、有限、未超 100 ms 且不在零点维护中的轴有效。初始化和维护宽限时间不计为新测量 |
+| `position[7]`、`velocity[7]`、`effort[7]` | 固定 float32 数组，顺序同上表，原始电机 rad、rad/s、Nm，含第七轴。源值本来就是 float32 |
+
+在 Jetson 加载配套控制栈后，先确认已支撑、输出关闭、没有其他原始 JointState 发布者，再在启动控制器、桌面或负载测试前运行
+
+```bash
+ros2 run microros_stm32h723_bridge compact_joint_state_bridge
+```
+
+节点用新鲜的协议 4 MotorControlStatus 核对身份，要求全七轴有效。转换后以 best effort、深度 1 在 `/stm32/joint_states` 发布原名、原单位和原始 stamp，`frame_id` 为 `base_link`。不替换 JointState Broadcaster 的 `/joint_states`，不做夹爪标定或补时间。检查 `ros2 topic info /stm32/joint_states --verbose` 只有一个发布者。身份缺失、无效轴或维护会造成反馈空档。不得同时部署两个转换器或另一路标准发布者。回退前确认安全停机，停止转换器并恢复默认构建，再核验反馈、时钟和独立停机证明。
 
 ### Agent epoch 与 `header.stamp`（采集对齐）
 
@@ -369,8 +399,10 @@ ros2 topic pub --once /stm32/zero_position/set std_msgs/msg/UInt32 '{data: 1}'
   Agent 稳定性问题。可用相邻两次 `joint_state_publish_count` 之差核对实际发布率。
 - `usb_tx_overflow_count` 表示 16 KiB TX 队列无法容纳完整 XRCE 写入的次数；正常为
   0。`usb_tx_high_water_mark` 用于核对最坏积压量，必须始终小于 16383。
-- `max_joint_state_publish_gap_ms` 是启动以来两次成功 JointState 发布之间的最大
+- `max_joint_state_publish_gap_ms` 是启动以来两次成功关节反馈发布之间的最大
   本地间隔；在上位机使用 100 ms timeout 时应始终显著小于 100。
+
+诊断中 `joint_state_publish_count` 和 `max_joint_state_publish_gap_ms` 只统计板端实际选择的高频发布器。转换后的实收率和空档要在 Jetson 另测。
 
 ### 时钟诊断 v2 扩展
 
@@ -383,7 +415,7 @@ ros2 topic pub --once /stm32/zero_position/set std_msgs/msg/UInt32 '{data: 1}'
 | 22 | clock_epoch_generation；成功建连与 session 退出时 reset 递增，当前无有效 stamp 或纠偏超过 100 ms 的新 epoch 也递增 |
 | 23 | 最近接纳样本相对当前映射的纠偏 ms，以 int32 二补码装入 uint32；正值为时钟需前移 |
 
-同步失效仍发布反馈，但三类带时间戳消息（JointState、HardwareStatus、零位状态）
+同步失效时，关节反馈（标准或紧凑）、HardwareStatus、MotorControlStatus 与零位状态
 显式清零 stamp，避免残留上次值。诊断 1 Hz，关节/硬件目标频率仍为 250 Hz。
 
 ## POS_VEL V2 control and runtime configuration

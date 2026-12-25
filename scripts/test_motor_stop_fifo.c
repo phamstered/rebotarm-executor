@@ -729,8 +729,247 @@ static void test_bounded_rx_and_fault(void)
     assert(protocol_recv(&id, data, 5U, NULL) == 0 && id == feedback_ids[1]);
 }
 
+/* The same wire assertions run in both the baseline and opt-in builds. */
+static MotorBridgeCommand start_track(void)
+{
+    fixture();
+    state.control.verified_joint_mask = MV2_ALL;
+    for (unsigned i = 0; i < 7; ++i) {
+        state.control.control_modes[i] = DAMIAO_MODE_MIT;
+        state.last_feedback_request_ms[i] = clock_ms;
+    }
+    state.motor_enabled[0] = true;
+    MotorBridgeCommand cmd = {.sequence = 1, .mode = MOTOR_MODE_TRACK};
+    cmd.position[0] = 0.25f;
+    cmd.velocity[0] = 0.1f;
+    cmd.kp[0] = 12.0f;
+    cmd.kd[0] = 0.25f;
+    cmd.effort[0] = 1.0f;
+    assert(motor_bridge_accept_masked_command(&cmd, 1, clock_ms));
+    return cmd;
+}
+
+static void expect_mit_target(float position)
+{
+    uint8_t expected[DAMIAO_DLC];
+    damiao_encode_mit_cmd(position, state.command.velocity[0], state.command.effort[0],
+        state.command.kp[0], state.command.kd[0], &motor_limits[0], expected);
+    drain(TX_CAPACITY);
+    motor_bridge_control_step(clock_ms);
+    assert(tx_count == 1 && accepted[accepted_count - 1].id == 1);
+    assert(!memcmp(expected, accepted[accepted_count - 1].data, DAMIAO_DLC));
+}
+
+static void next_target(MotorBridgeCommand *cmd, float position, float expected)
+{
+    clock_ms += 4;
+    ++cmd->sequence;
+    cmd->position[0] = position;
+    assert(motor_bridge_accept_masked_command(cmd, 1, clock_ms));
+    expect_mit_target(MOTOR_TRACK_SMOOTHING ? expected : position);
+}
+
+static void test_mit_track_targets(void)
+{
+    MotorBridgeCommand cmd = start_track();
+    expect_mit_target(0.25f);
+    next_target(&cmd, 1.25f, 0.75f);
+    /* A reversal starts from the submitted midpoint. */
+    next_target(&cmd, -0.25f, 0.25f);
+    next_target(&cmd, -0.25f, -0.25f);
+    next_target(&cmd, 0.25f, 0.0f);
+    clock_ms += 4;
+    expect_mit_target(0.25f);
+    assert(state.last_command_ms == clock_ms - 4 && state.snapshot.last_command_sequence == 5);
+    cmd.kp[0] = 0.0f;
+    next_target(&cmd, 3.0f, 3.0f);
+    cmd.kp[0] = 10.0f;
+    next_target(&cmd, 0.0f, 0.0f);
+    next_target(&cmd, 15.0f, 15.0f);  /* Encoder saturation cannot enter history. */
+    next_target(&cmd, 1.0f, 1.0f);
+    next_target(&cmd, 0.0f, 0.5f);
+    MotorBridgeCommand stop = disable(cmd.sequence + 1);
+    assert(motor_bridge_accept_command(&stop, clock_ms));
+    drain(TX_CAPACITY);
+    motor_bridge_service_events(clock_ms);
+    assert(tx_count == 7 && state.snapshot.mode == MOTOR_MODE_DISABLE);
+    for (unsigned i = accepted_count - 7; i < accepted_count; i++) assert(is_stop(&accepted[i]));
+#if MOTOR_TRACK_SMOOTHING
+    assert(!state.track.valid);
+#endif
+}
+
+static void test_pos_vel_track_targets(void)
+{
+    MotorCommandV2 cmd = seed_with_synchronized_poll_collision();
+    drain(TX_CAPACITY);
+    clock_ms += 4;
+    motor_bridge_control_step(clock_ms);
+    assert(tx_count == 2 && state.seed_enable_sent == 0x40);
+    drain(TX_CAPACITY);
+    push_feedback(6, clock_ms)->data[0] |= DAMIAO_STATUS_ENABLED << 4;
+    clock_ms += 4;
+    motor_bridge_control_step(clock_ms);
+    assert(state.seed_enabled_seen == 0x40 && state.snapshot.mode == MOTOR_MODE_HOLD);
+    cmd.mode = MOTOR_MODE_TRACK;
+    const float targets[] = {-2.0f, 2.0f, 2.0f, -1.0f};
+    const float ramp[] = {-2.0f, 0.0f, 2.0f, 0.5f};
+    for (unsigned i = 0; i < 4; ++i) {
+        drain(TX_CAPACITY);
+        clock_ms += 4;
+        cmd.position[6] = targets[i];
+        cmd.velocity_limit[6] = 0.1f * (i + 1);
+        ++cmd.sequence;
+        assert(motor_bridge_accept_command_v2(&cmd, clock_ms));
+        motor_bridge_control_step(clock_ms);
+        assert(tx_count == 1 && accepted[accepted_count - 1].id == 0x107);
+        uint8_t expected[DAMIAO_DLC];
+        damiao_encode_pos_vel_cmd(MOTOR_TRACK_SMOOTHING ? ramp[i] : targets[i],
+            cmd.velocity_limit[6], expected);
+        assert(!memcmp(expected, accepted[accepted_count - 1].data, DAMIAO_DLC));
+    }
+    drain(TX_CAPACITY);
+    cmd.mode = MOTOR_MODE_HOLD;
+    cmd.position[6] = 0;
+    ++cmd.sequence;
+    clock_ms += 4;
+    assert(motor_bridge_accept_command_v2(&cmd, clock_ms));
+    motor_bridge_control_step(clock_ms);
+    float position;
+    memcpy(&position, accepted[accepted_count - 1].data, sizeof(position));
+    assert(position == state.snapshot.position[6]);
+#if MOTOR_TRACK_SMOOTHING
+    assert(!state.track.valid);
+#endif
+}
+
+#if MOTOR_TRACK_SMOOTHING
+static void test_track_resets(void)
+{
+    MotorBridgeCommand cmd = start_track();
+    expect_mit_target(0.25f);
+    next_target(&cmd, 1.25f, 0.75f);
+    /* A rejected frame cannot move history. */
+    cmd.position[0] = 10.0f;
+    assert(!motor_bridge_accept_masked_command(&cmd, 1, clock_ms));
+    next_target(&cmd, -0.25f, 0.25f);
+    motor_bridge_skip_track_history();
+    next_target(&cmd, 1.25f, 1.25f);
+    push_feedback(0, clock_ms);
+    push_feedback(0, clock_ms)->data[0] |= DAMIAO_STATUS_ENABLED << 4;
+    motor_bridge_service_events(clock_ms);
+    assert(state.motor_enabled[0] && !state.track.valid);
+    next_target(&cmd, 0.5f, 0.5f);
+    cmd.mode = MOTOR_MODE_HOLD;
+    ++cmd.sequence;
+    assert(motor_bridge_accept_masked_command(&cmd, 1, clock_ms));
+    assert(!state.track.valid);
+    cmd.mode = MOTOR_MODE_TRACK;
+    next_target(&cmd, -0.5f, -0.5f);
+    cmd.mode = MOTOR_MODE_RETURN;
+    next_target(&cmd, 0.0f, 0.0f);
+    cmd.mode = MOTOR_MODE_TRACK;
+    next_target(&cmd, 1.0f, 1.0f);
+    state.motor_enabled[0] = false;
+    state.enable_pending[0] = true;
+    state.last_enable_ms[0] = clock_ms;
+    motor_bridge_control_step(clock_ms);
+    assert(!state.track.valid);
+    state.motor_enabled[0] = true;
+    next_target(&cmd, 0.25f, 0.25f);
+    fail_send = true;
+    motor_bridge_control_step(clock_ms);
+    assert(!state.track.valid && state.snapshot.mode == MOTOR_MODE_DISABLE);
+
+    /* Isolate the history key from the independent command admission layer. */
+    cmd = start_track();
+    expect_mit_target(0.25f);
+    for (unsigned field = 0; field < 7; ++field) {
+        switch (field) {
+        case 0: ++state.control.boot_id; break;
+        case 1: ++state.control.control_epoch; break;
+        case 2: ++state.control.owner_source_id; break;
+        case 3: ++state.control.lease_id; break;
+        case 4: state.using_masked_mit = false; break;
+        case 5: state.using_v2 = true; break;
+        case 6: state.mit_joint_mask = 3; break;
+        }
+        prepare_track(state.mit_joint_mask, clock_ms);
+        assert(!state.track.valid);
+        assert(track_position(0, 1.0f, clock_ms) == 1.0f);
+    }
+    prepare_track(3, clock_ms + 8);
+    assert(!state.track.valid);
+
+    cmd = start_track();
+    expect_mit_target(0.25f);
+    next_target(&cmd, 1.25f, 0.75f);
+    drain(TX_CAPACITY);
+    clock_ms = state.last_command_ms + 100;
+    for (unsigned i = 0; i < 7; ++i) {
+        state.last_feedback_request_ms[i] = clock_ms;
+        push_feedback(i, clock_ms)->data[0] |= (i ? 0 : DAMIAO_STATUS_ENABLED << 4);
+    }
+    motor_bridge_control_step(clock_ms);
+    assert(state.snapshot.mode == MOTOR_MODE_TRACK);
+    drain(TX_CAPACITY);
+    motor_bridge_control_step(++clock_ms);
+    assert(state.snapshot.mode == MOTOR_MODE_HOLD && !state.track.valid);
+    assert(state.hold_position[0] == state.snapshot.position[0]);
+    assert(state.last_command_ms == clock_ms - 101);
+    next_target(&cmd, 0.5f, 0.5f);
+    drain(TX_CAPACITY);
+    clock_ms += 101;
+    motor_bridge_control_step(clock_ms);
+    assert(!state.track.valid && state.snapshot.mode == MOTOR_MODE_DISABLE);
+    assert(state.snapshot.fault_code == MOTOR_FAULT_FEEDBACK_TIMEOUT);
+}
+#endif
+
+#if MOTOR_COMPACT_FEEDBACK
+static void test_compact_feedback_age(void)
+{
+    fixture();
+    MotorBridgeSnapshot sample;
+    motor_bridge_get_snapshot(&sample);
+    assert(!sample.valid_joint_mask && sample.age_ms[0] == UINT16_MAX);
+    clock_ms = 60;
+    for (unsigned i = 0; i < 7; ++i) push_feedback(i, clock_ms - 100 + i);
+    motor_bridge_service_events(clock_ms);
+    state.snapshot.last_command_sequence = 123;
+    motor_bridge_get_snapshot(&sample);
+    assert(sample.boot_id == 42 && sample.control_epoch == 1);
+    assert(sample.last_command_sequence == 123 && sample.valid_joint_mask == 0x7f);
+    for (unsigned i = 0; i < 7; ++i) assert(sample.age_ms[i] == 100 - i);
+    ++clock_ms;
+    motor_bridge_get_snapshot(&sample);
+    assert(sample.age_ms[0] == 101 && sample.valid_joint_mask == 0x7e);
+    state.zero_snapshot.busy = true;
+    motor_bridge_get_snapshot(&sample);
+    assert(!sample.valid_joint_mask);
+    finish_zero_request(1, 0, MOTOR_ZERO_RESULT_OK);
+    motor_bridge_get_snapshot(&sample);
+    assert(!sample.valid_joint_mask && sample.age_ms[1] == UINT16_MAX);
+    push_feedback(5, clock_ms);
+    motor_bridge_service_events(clock_ms);
+    motor_bridge_get_snapshot(&sample);
+    assert(sample.valid_joint_mask == 0x20 && sample.age_ms[5] == 0);
+    clock_ms += 70000;
+    motor_bridge_get_snapshot(&sample);
+    assert(!sample.valid_joint_mask && sample.age_ms[5] == UINT16_MAX);
+}
+#endif
+
 int main(void)
 {
+    test_mit_track_targets();
+    test_pos_vel_track_targets();
+#if MOTOR_TRACK_SMOOTHING
+    test_track_resets();
+#endif
+#if MOTOR_COMPACT_FEEDBACK
+    test_compact_feedback_age();
+#endif
     test_deadlines_and_event_budget();
     test_event_drain_and_stop_priority();
     test_bounded_rx_and_fault();
@@ -748,6 +987,7 @@ int main(void)
     test_startup_wait_is_bounded();
     test_real_boot_orders_stop_before_feedback();
     test_failed_boot_still_completes_stop_at_runtime();
-    puts("eight-slot motor STOP and enable FIFO tests passed");
+    printf("eight-slot motor STOP, enable and TRACK tests passed (smooth=%d compact=%d)\n",
+        MOTOR_TRACK_SMOOTHING, MOTOR_COMPACT_FEEDBACK);
     return 0;
 }

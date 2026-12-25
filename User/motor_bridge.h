@@ -27,6 +27,13 @@ uint32_t motor_bridge_copy_bench_startup_trace(uint32_t start_sequence,
     MotorBenchTraceRecord *output, uint32_t capacity, MotorBenchStartupPage *page);
 #endif
 
+#ifndef MOTOR_TRACK_SMOOTHING
+#define MOTOR_TRACK_SMOOTHING 0
+#endif
+#ifndef MOTOR_COMPACT_FEEDBACK
+#define MOTOR_COMPACT_FEEDBACK 0
+#endif
+
 #define MOTOR_BRIDGE_JOINT_COUNT 7U
 #define MOTOR_BRIDGE_ACTIVE_JOINT_MASK 0x7FUL
 #define MOTOR_BRIDGE_CONTROL_PERIOD_MS 4U
@@ -93,6 +100,12 @@ typedef struct {
     float velocity[MOTOR_BRIDGE_JOINT_COUNT];
     float effort[MOTOR_BRIDGE_JOINT_COUNT];
     uint32_t last_feedback_ms[MOTOR_BRIDGE_JOINT_COUNT];
+#if MOTOR_COMPACT_FEEDBACK
+    uint64_t boot_id;
+    uint32_t control_epoch;
+    uint16_t age_ms[MOTOR_BRIDGE_JOINT_COUNT];
+    uint8_t valid_joint_mask;
+#endif
 } MotorBridgeSnapshot;
 
 typedef struct {
@@ -123,6 +136,10 @@ bool motor_bridge_accept_masked_command(const MotorBridgeCommand *command, uint3
 /* The control task is the only caller. A true return resets the periodic
  * deadline after blocking zero maintenance. Events may send STOP only. */
 bool motor_bridge_control_step(uint32_t now_ms);
+#if MOTOR_TRACK_SMOOTHING
+/* Control task only, after a skipped deadline. */
+void motor_bridge_skip_track_history(void);
+#endif
 void motor_bridge_service_events(uint32_t now_ms);
 bool motor_bridge_stop_pending(void);
 void motor_bridge_safety_step(uint32_t now_ms);

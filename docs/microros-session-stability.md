@@ -33,6 +33,8 @@ cmake --build build/Debug
 
 ## 无运动负载验证
 
+采用 [P4 紧凑反馈](./ros2-interface#紧凑反馈)时，先在 Jetson 的同一隔离域启动转换节点并核对唯一发布者。脚本继续计数标准 JointState，板端诊断统计实际选用的反馈流。原始路径与转换路径分别留档。运行时读 `MotorControlStatus.protocol_version` 必须为 4，启动标识和控制代次均非零。IDL 的历史常量 `PROTOCOL_VERSION=2` 无法判断当前固件能力。
+
 脚本只发送 `MODE_DISABLE` 和全零数组，不会使能电机。**它会请求全局停机**，只在机械臂已支撑、输出已关闭且没有其他命令源的隔离环境运行。脚本要求唯一状态源、无其他命令发布者、无租约或所有者、已禁用且无故障。两类状态中已接纳的序号必须相同。非零旧序号还要求近期关闭证明。后续序号按 uint32 递增并跳过 0。ROS 图检查不能替代现场隔离。
 
 ```bash
@@ -52,7 +54,7 @@ journalctl -u micro-ros-agent-stm32h723.service --since "2 minutes ago" \
   | grep -E 'delete_client|create_client'
 ```
 
-完整 ros2_control 验证使用 100 Hz controller update rate，正常运行不应周期性重建 session。
+完整 ros2_control 验证先使用默认 100 Hz controller update rate，受管轨迹再分组评估 200 或 250 Hz。正常运行不应周期性重建 session。
 同样，[生产插件激活时](https://github.com/phamstered/rebotarm-ros2-stack/blob/d5db167/src/plugin/microros_stm32h723_bridge/src/micro_ros_system.cpp#L473-L506)会读取固件已接纳的 `last_command_sequence` 并从后续序号发送。MCU 重启仍须核对新的身份和驱动状态，旧租约不能沿用。
 
 ## 2026-08-31 实测结果
