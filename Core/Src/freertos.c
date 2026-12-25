@@ -25,6 +25,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "microros_clock_sync.h"
+#include "motor_timing.h"
 #include "vofa.h"
 #include "cmsis_os2.h"
 #include "bsp_fdcan.h"
@@ -794,7 +795,10 @@ static uint64_t microros_monotonic_ms(void)
 static void microros_sync_clock(void)
 {
   uint64_t begin = microros_monotonic_ms();
+  MT_START(sync_start);
   rmw_ret_t result = rmw_uros_sync_session(10);
+  MT_END(MT_SYNC_WORK, sync_start);
+  MT_LOG(MT_SYNC, 0U, result, microros_clock.generation);
   uint64_t end = microros_monotonic_ms();
   bool success = result == RMW_RET_OK && rmw_uros_epoch_synchronized();
   microros_clock_sample(&microros_clock, end,
@@ -811,6 +815,8 @@ static const char *const joint_names[MOTOR_BRIDGE_JOINT_COUNT] = {
 static void joint_command_callback(const void *message)
 {
   const microros_stm32h723_bridge__msg__JointCommand *ros_command = message;
+  MT_START(dispatch);
+  MT_LOG(MT_CALLBACK, ros_command->sequence, 1U, ros_command->mode);
   MotorBridgeCommand command = {0};
   command.sequence = ros_command->sequence;
   command.mode = ros_command->mode;
@@ -822,11 +828,14 @@ static void joint_command_callback(const void *message)
     command.effort[i] = ros_command->effort[i];
   }
   (void)motor_bridge_accept_command(&command, HAL_GetTick());
+  MT_END(MT_DISPATCH, dispatch);
 }
 
 static void joint_command_masked_callback(const void *message)
 {
   const microros_stm32h723_bridge__msg__JointCommandMasked *ros_command = message;
+  MT_START(dispatch);
+  MT_LOG(MT_CALLBACK, ros_command->sequence, 2U, ros_command->mode);
   MotorBridgeCommand command = {0};
   command.sequence = ros_command->sequence;
   command.mode = ros_command->mode;
@@ -838,11 +847,14 @@ static void joint_command_masked_callback(const void *message)
     command.effort[i] = ros_command->effort[i];
   }
   (void)motor_bridge_accept_masked_command(&command, ros_command->active_joint_mask, HAL_GetTick());
+  MT_END(MT_DISPATCH, dispatch);
 }
 
 static void joint_command_v2_callback(const void *message)
 {
   const microros_stm32h723_bridge__msg__JointCommandV2 *input = message;
+  MT_START(dispatch);
+  MT_LOG(MT_CALLBACK, input->sequence, 3U, input->mode);
   MotorCommandV2 command = {0};
   command.boot_id = input->boot_id;
   command.control_epoch = input->control_epoch;
@@ -855,12 +867,14 @@ static void joint_command_v2_callback(const void *message)
   memcpy(command.position, input->position, sizeof(command.position));
   memcpy(command.velocity_limit, input->velocity_limit, sizeof(command.velocity_limit));
   (void)motor_bridge_accept_command_v2(&command, HAL_GetTick());
+  MT_END(MT_DISPATCH, dispatch);
 }
 
 static void motor_control_callback(const void *request, void *response)
 {
   const microros_stm32h723_bridge__srv__MotorControl_Request *input = request;
   microros_stm32h723_bridge__srv__MotorControl_Response *output = response;
+  MT_START(service_start);
   MotorControlRequest command = {0};
   command.action = input->action;
   command.operation_id = input->operation_id;
@@ -877,6 +891,8 @@ static void motor_control_callback(const void *request, void *response)
   output->control_epoch = result.control_epoch;
   output->lease_id = result.lease_id;
   output->operation_id = result.operation_id;
+  MT_END(MT_SERVICE_WORK, service_start);
+  MT_LOG(MT_SERVICE, input->operation_id, input->action, result.error_code);
 }
 
 static void publish_motor_control_status(void)
@@ -1040,9 +1056,11 @@ static void publish_timer_callback(rcl_timer_t *timer, int64_t last_call_time)
     return;
   }
 
+  MT_START(publish_start);
   MotorBridgeSnapshot snapshot;
   MotorBridgeZeroSnapshot zero_snapshot;
   motor_bridge_get_snapshot(&snapshot);
+  MT_LOG(MT_SNAPSHOT, snapshot.last_command_sequence, snapshot.mode, snapshot.active_joint_mask);
   motor_bridge_get_zero_snapshot(&zero_snapshot);
   for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
     joint_state_message.position.data[i] = snapshot.position[i];
@@ -1178,6 +1196,9 @@ static void publish_timer_callback(rcl_timer_t *timer, int64_t last_call_time)
 #if MOTOR_BENCH_JOINT7_POSVEL
   publish_bench_diagnostics(HAL_GetTick());
 #endif
+  MT_END(MT_PUBLISH_WORK, publish_start);
+  MT_LOG(MT_PUBLISH, snapshot.last_command_sequence,
+         microros_diagnostics.joint_state_publish_count, microros_diagnostics.publish_failure_count);
 }
 
 static bool init_ros_messages(void)
@@ -1479,6 +1500,7 @@ void StartMicrorosTask(void *argument)
       bench_publish_startup_next = true;
 #endif
       microros_diagnostics.session_generation++;
+      MT_LOG(MT_SESSION, 0U, microros_diagnostics.session_generation, 0U);
       microros_diagnostics.consecutive_ping_failures = 0U;
       microros_diagnostics.consecutive_spin_failures = 0U;
       microros_clock_reset(&microros_clock);
@@ -1487,9 +1509,11 @@ void StartMicrorosTask(void *argument)
 
     uint32_t last_ping_ms = HAL_GetTick();
     while (initialized) {
+      MT_START(spin_start);
       rcl_ret_t spin_result =
         rclc_executor_spin_some(
           &executor, RCL_MS_TO_NS(MICROROS_EXECUTOR_SPIN_TIMEOUT_MS));
+      MT_END(MT_SPIN_WORK, spin_start);
       microros_diagnostics.last_spin_return_code = (uint32_t)spin_result;
       if (spin_result == RCL_RET_OK || spin_result == RCL_RET_TIMEOUT) {
         microros_diagnostics.consecutive_spin_failures = 0U;
@@ -1511,8 +1535,11 @@ void StartMicrorosTask(void *argument)
       if ((uint32_t)(HAL_GetTick() - last_ping_ms) >=
           MICROROS_PING_PERIOD_MS) {
         last_ping_ms = HAL_GetTick();
+        MT_START(ping_start);
         rmw_ret_t ping_result =
           rmw_uros_ping_agent(MICROROS_PING_TIMEOUT_MS, 1U);
+        MT_END(MT_PING_WORK, ping_start);
+        MT_LOG(MT_PING, 0U, ping_result, 0U);
         microros_diagnostics.last_ping_return_code = (uint32_t)ping_result;
         if (ping_result == RMW_RET_OK) {
           microros_diagnostics.consecutive_ping_failures = 0U;

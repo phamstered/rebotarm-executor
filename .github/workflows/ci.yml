@@ -42,6 +42,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-arm-none-eabi cmake ninja-build
 
+      - name: Timing and session admission tests
+        run: |
+          python3 scripts/test_motor_timing.py
+          python3 scripts/test_session_load_metrics.py
+
       - name: Clock mapping host tests
         run: |
           cc -std=c11 -Wall -Wextra -Werror -ICore/Inc scripts/test_clock_sync.c -o /tmp/clock-sync-test
@@ -115,6 +120,11 @@ jobs:
 
       - name: Build (Debug)
         run: cmake --build build/Debug
+
+      - name: Build opt-in DWT trace
+        run: |
+          cmake --preset Release -B build/TraceRelease -DMOTOR_TIMING_TRACE=ON
+          cmake --build build/TraceRelease
 
       - name: Build explicit seven-axis profile
         run: |

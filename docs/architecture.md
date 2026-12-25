@@ -4,7 +4,9 @@
 
 ## 固件角色
 
-固件将上位机 ROS 2 命令桥接到 7 路达妙电机的实时 MIT 控制，并回传关节状态与硬件状态。目标节点名 `stm32h723_motor_bridge`。**ROS / USB 不得阻塞控制与安全任务**；失联与异常输入走 HOLD / DISABLE 等保护路径。
+固件将上位机 ROS 2 命令桥接到 7 路达妙电机，支持整组和掩码 MIT，另有需显式配置并验证的 POS_VEL 模式。节点 `stm32h723_motor_bridge` 回传关节和硬件状态。**ROS / USB 不得阻塞控制与安全任务**。失联与异常输入走 HOLD / DISABLE 等保护路径。
+
+后续优化建议、测量方法与验收条件见[ROS 2 与 FreeRTOS 七轴控制优化方案](./ros2-freertos-performance)。
 
 关节顺序与 CAN 映射见 [ROS 2 接口](./ros2-interface)。首轮配置使用 `active_joint_mask=0x7F`（`ESC_ID=0x01..0x07`，`MST_ID=0x11..0x17` → joint1..joint6 与夹爪）；完整控制前须逐轴核对实机地址、方向、零点与传动换算。
 
@@ -32,19 +34,26 @@ CubeMX 生成文件中的手工修改必须落在 `/* USER CODE BEGIN ... */` �
 ## FreeRTOS 要点
 
 - API：CMSIS-RTOS V2（`osThreadNew`、`osDelay` 等）。
-- 堆：heap_4（配置见工程；`CLAUDE.md` 记载总堆约 15360 字节）。
+- `Core/Inc/FreeRTOSConfig.h` 配置 heap_4，FreeRTOS 总堆为 32 KiB。
 - Tick：1000 Hz；HAL 时间基准用 TIM6（非 SysTick）。
 - 调用 FreeRTOS API 的中断优先级数值须 ≥ `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY`（工程中为 5）。
 
-计划中的任务划分（见 `PLAN.md`）：`motor_control_task`、`safety_task`、`micro_ros_task`、`diagnostic_task` 等，以明确优先级与栈预算隔离控制与通信。
+默认构建的主要任务如下。`Core/Src/main.c` 创建控制、安全和 micro-ROS 任务，传输层首次打开时创建 USB 发送任务。诊断随 micro-ROS 发布定时器执行。
+
+| 任务 | 优先级 | 当前调度 |
+|---|---|---|
+| `motorControl` | Realtime | 初始化后以 4 ms 为周期处理反馈和控制，零点维护走单独路径 |
+| `safety` | High | 每 10 ms 检查反馈、租约和命令超时 |
+| `usbTx` | AboveNormal | 等待发送队列和 USB 完成通知 |
+| `microros` | Normal | 同一任务执行订阅、服务、4 ms 发布定时器、探测、校时和会话重建 |
 
 ## 外设引脚（文档记载）
 
 | 外设 | 引脚 | 功能 |
 |------|------|------|
-| FDCAN1 | PD0 (RX), PD1 (TX) | CAN 通信 |
-| FDCAN2 | PB5 (RX), PB6 (TX) | CAN 通信 |
-| USB OTG HS | PA9 (VBUS), PA10 (ID) 等 | USB CDC / micro-ROS 传输 |
+| FDCAN1 | PD0 (RX), PD1 (TX) | 当前电机桥收发 |
+| FDCAN2 | PB5 (RX), PB6 (TX) | 已初始化并启动，电机桥尚未路由到该口 |
+| USB OTG HS | PA11 (DM), PA12 (DP) | 内置 PHY，Full Speed，USB CDC / micro-ROS 传输 |
 
 FDCAN 与 USB 细节见 [FDCAN 集成](./fdcan-integration)、[Vofa+ USB CDC](./vofa-usb-cdc-integration)。控制侧实际使用的总线模式与周期以 [ROS 2 接口](./ros2-interface) 为准（例如 7 电机统一 250 Hz、经典 CAN 1 Mbit/s）。
 

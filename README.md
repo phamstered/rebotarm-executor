@@ -36,7 +36,7 @@
 
 需本机已安装 `arm-none-eabi-gcc`、CMake、Ninja；烧录另需 ST-Link 或 OpenOCD。
 首次构建、`interfaces/` 消息或实体池需求更新后，先准备子模块并生成对应的 micro-ROS 静态库。
-准备脚本保留其他构建设置，并确保至少 11 个 publisher（生产 6 个、台架另加 5 个）；旧库不能仅修改头文件代替重建：
+准备脚本保留其他构建设置，确保至少 11 个 publisher 和 6 个 subscription（生产用 6 个和 5 个，台架另加 5 个和 1 个）。接口或容量变化后要重建静态库和头文件。
 
 ```bash
 git submodule update --init --recursive
@@ -47,7 +47,7 @@ printf 'y\n' | docker run -i --rm -v "$PWD":/project \
 ```
 
 V2 控制、异步切换和真实停机证明见[接口文档](docs/ros2-interface.md#pos-vel-v2-control-and-runtime-configuration)。
-POS_VEL 支持掩码默认 0，须完成逐型号/固件台架验证后才可开放。当前本地 Debug 链接占用约 93% DTCMRAM；运行时栈/堆余量仍需按接口文档完成台架测量。
+POS_VEL 支持掩码默认 0，须完成逐型号/固件台架验证后才可开放。[本地默认 Debug 链接占用约 94.4% DTCMRAM](docs/ros2-freertos-performance.md#本轮离线验证)，运行时栈和堆余量仍需按接口文档完成台架测量。
 首次 joint7 验证可使用默认关闭的[受限台架构建](docs/ros2-interface.md#joint7-bench-image)，它不改变生产资格表，必须显式指定位置窗口和速度上限。
 台架镜像可经 ROS 导出只读启动参数和有界 joint7 CAN 记录，详见[诊断接口](docs/ros2-interface.md#bench-diagnostics-over-ros)。诊断不改写参数、不自动使能，发送入队记录不等于线侧完成或运动验收通过。
 台架还提供默认不执行的[临时加速度事务](docs/ros2-interface.md#bench-volatile-acceleration-profile)：仅允许 joint7 固定 ACC 参数及原值恢复，独立读回成功后才开放 POS_VEL 租约；不保存驱动 Flash。MCU 重启不等于电机参数恢复。
@@ -86,6 +86,7 @@ npm run docs:dev
 | 文档 | 说明 |
 |---|---|
 | [架构概览](docs/architecture.md) · [Pages](https://phamstered.github.io/rebotarm-executor/architecture) | 目录分层、任务与外设边界 |
+| [ROS 2 与 FreeRTOS 七轴控制优化方案](docs/ros2-freertos-performance.md) | 性能测量、单路调度、主机升频、双 CAN 预算与回退条件（提案） |
 | [构建与烧录](docs/build.md) · [Pages](https://phamstered.github.io/rebotarm-executor/build) | CMake Presets、`flash.sh`、监控 |
 | [ROS 2 接口](docs/ros2-interface.md) · [Pages](https://phamstered.github.io/rebotarm-executor/ros2-interface) | **权威** topic / 消息 / 模式 / 故障码 |
 | [FDCAN 集成](docs/fdcan-integration.md) · [Pages](https://phamstered.github.io/rebotarm-executor/fdcan-integration) | Damiao / FDCAN 集成说明 |

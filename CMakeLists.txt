@@ -33,6 +33,10 @@ message("Build type: " ${CMAKE_BUILD_TYPE})
 add_compile_definitions(HAL_USB_TIMEOUT=100000U)
 include(cmake/joint7-bench.cmake)
 include(cmake/posvel-profile.cmake)
+option(MOTOR_TIMING_TRACE "Collect local DWT timing records in RAM_D1" OFF)
+if(MOTOR_TIMING_TRACE)
+    add_compile_definitions(MOTOR_TIMING_TRACE=1)
+endif()
 
 # Enable CMake support for ASM and C languages
 enable_language(C ASM)
@@ -50,7 +54,7 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user sources here
+    User/motor_timing.c
 )
 
 # Add include paths

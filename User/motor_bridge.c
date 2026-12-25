@@ -1,4 +1,5 @@
 #include "motor_bridge.h"
+#include "motor_timing.h"
 
 #include "FreeRTOS.h"
 #include "bsp_fdcan.h"
@@ -201,9 +202,22 @@ static uint16_t validate_command(const MotorBridgeCommand *command)
     return MOTOR_FAULT_NONE;
 }
 
+#if MOTOR_TIMING_TRACE
+static MotorTimingStamp decoded_at[MOTOR_BRIDGE_JOINT_COUNT];
+static uint32_t decoded_mask;
+
+static void trace_identity(uint32_t sequence)
+{
+    MT_LOG(MT_IDENTITY, sequence, (uint32_t)state.control.boot_id, state.control.boot_id >> 32);
+    MT_LOG(MT_OWNER, sequence, (uint32_t)state.control.owner_source_id, state.control.owner_source_id >> 32);
+    MT_LOG(MT_STREAM, sequence, state.control.control_epoch, state.control.lease_id);
+}
+#endif
+
 static bool send_frame(uint16_t can_id, uint8_t *data)
 {
     bool success = fdcanx_send_data(&hfdcan1, can_id, data, DAMIAO_DLC) == 0U;
+    MT_LOG(MT_CAN_QUEUE, state.snapshot.last_command_sequence, can_id, success);
 #if MOTOR_BENCH_JOINT7_POSVEL
     bench_trace_can(success ? MOTOR_BENCH_TRACE_TX_OK : MOTOR_BENCH_TRACE_TX_ERROR,
                     can_id, data, HAL_GetTick());
@@ -402,6 +416,7 @@ static void request_disable(void)
         state.enable_pending[i] = false;
     }
     if (!state.disable_pending && !state.disable_tx_wait) {
+        motor_timing_stop(state.snapshot.last_command_sequence);
         state.disable_required_mask = required;
         state.disable_remaining_mask = required;
     } else {
@@ -451,6 +466,7 @@ static bool initialize_disabled_outputs(uint32_t timeout_ms)
         if (state.snapshot.fault_code == MOTOR_FAULT_CAN_TX) return false;
         if (!state.disable_pending && fdcan1_tx_empty()) {
             state.disable_tx_wait = false;
+            motor_timing_drained(state.snapshot.last_command_sequence);
             state.disable_ms = HAL_GetTick();
             return true;
         }
@@ -746,6 +762,7 @@ static bool accept_mit_command(const MotorBridgeCommand *command, uint32_t mask,
     if (!disable && motor_bench_profile_inhibits(&motor_bench_profile)) {
         state.control.rejected_sequence = command->sequence;
         state.control.reject_code = MV2_BUSY;
+        MT_LOG(MT_REJECT, command->sequence, MV2_BUSY, 2U);
         taskEXIT_CRITICAL(); return false;
     }
 #endif
@@ -776,6 +793,7 @@ static bool accept_mit_command(const MotorBridgeCommand *command, uint32_t mask,
     if (!disable && state.communication_loss_latched) fault = MOTOR_FAULT_COMMAND_LOSS_LATCHED;
     if (!disable && bench_latched_fault()) fault = bench_latched_fault();
     if (fault != MOTOR_FAULT_NONE) {
+        MT_LOG(MT_REJECT, command->sequence, fault, 1U);
         /* Wrong-protocol traffic is diagnostic only and cannot disturb its owner. */
         if (fault == MOTOR_FAULT_CONTROL_MODE) {
             state.control.rejected_sequence = command->sequence;
@@ -806,6 +824,10 @@ static bool accept_mit_command(const MotorBridgeCommand *command, uint32_t mask,
         bench_latched_fault() ? bench_latched_fault() :
         (state.drive_fault_latched ? MOTOR_FAULT_DRIVE : MOTOR_FAULT_NONE);
     set_mode(command->mode);
+#if MOTOR_TIMING_TRACE
+    trace_identity(command->sequence);
+#endif
+    motor_timing_accept(command->sequence, command->mode, mask);
     taskEXIT_CRITICAL(); return true;
 }
 
@@ -868,6 +890,12 @@ bool motor_bridge_accept_command_v2(const MotorCommandV2 *command, uint32_t now_
         state.last_command_ms = now_ms;
         state.snapshot.last_command_sequence = command->sequence;
         set_mode(command->mode);
+#if MOTOR_TIMING_TRACE
+        trace_identity(command->sequence);
+#endif
+        motor_timing_accept(command->sequence, command->mode, command->active_joint_mask);
+    } else {
+        MT_LOG(MT_REJECT, command->sequence, error, 2U);
     }
     taskEXIT_CRITICAL(); return error == MV2_OK;
 }
@@ -1060,6 +1088,11 @@ static void consume_feedback(uint32_t now_ms)
                 state.snapshot.effort[i] = feedback.torq;
                 state.snapshot.last_feedback_ms[i] = now_ms;
                 state.received_feedback_ms[i] = received_ms;
+#if MOTOR_TIMING_TRACE
+                decoded_at[i] = motor_timing_stamp();
+                decoded_mask |= 1U << i;
+                MT_LOG(MT_FEEDBACK, 0U, i, received_ms);
+#endif
                 bool finite = isfinite(feedback.pos) &&
                     isfinite(feedback.vel) && isfinite(feedback.torq);
                 if (finite) state.feedback_valid_mask |= (1UL << i);
@@ -1181,6 +1214,7 @@ static void control_step_locked(uint32_t now_ms)
      * This is a nonblocking FIFO query, never a busy wait in the 4 ms loop. */
     if (state.disable_tx_wait && fdcan1_tx_empty()) {
         state.disable_tx_wait = false;
+        motor_timing_drained(state.snapshot.last_command_sequence);
         state.disable_ms = now_ms;
         for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i)
             state.last_feedback_request_ms[i] = now_ms - DISABLED_FEEDBACK_REQUEST_MS;
@@ -1384,6 +1418,10 @@ static void control_step_locked(uint32_t now_ms)
     }
 
 
+    motor_timing_select(state.snapshot.last_command_sequence, state.snapshot.mode, selected);
+#if MOTOR_TIMING_TRACE
+    uint32_t queued = 0U;
+#endif
     for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
         if (!(selected & (1U << i))) continue;
         if (state.using_v2) {
@@ -1401,12 +1439,18 @@ static void control_step_locked(uint32_t now_ms)
                                   state.command.kd[i], &motor_limits[i], data);
         }
         if (!send_frame(control_can_id(i), data)) {
+            motor_timing_batch(state.snapshot.last_command_sequence, selected, queued);
             state.snapshot.fault_code = MOTOR_FAULT_CAN_TX;
             set_mode(MOTOR_MODE_DISABLE);
             send_disable();
             return;
         }
+#if MOTOR_TIMING_TRACE
+        queued |= 1U << i;
+        MT_LOG(MT_AXIS_QUEUE, state.snapshot.last_command_sequence, i, control_can_id(i));
+#endif
     }
+    motor_timing_batch(state.snapshot.last_command_sequence, selected, queued);
 }
 
 void motor_bridge_control_step(uint32_t now_ms)
@@ -1415,9 +1459,15 @@ void motor_bridge_control_step(uint32_t now_ms)
      * The normal path contains bounded RX dequeue and nonblocking CAN enqueues;
      * serialize it with callbacks so DISABLE cannot race a late enable/frame. */
     if (state.zero_snapshot.busy) { process_zero_request(); return; }
+    MT_START(step_start);
+    motor_timing_step();
     taskENTER_CRITICAL();
+    MT_START(masked_start);
     control_step_locked(now_ms);
+    MT_END(MT_MASKED, masked_start);
+    MT_LOG(MT_CONTROL, state.snapshot.last_command_sequence, state.snapshot.mode, state.snapshot.fault_code);
     taskEXIT_CRITICAL();
+    MT_END(MT_STEP, step_start);
 }
 
 void motor_bridge_safety_step(uint32_t now_ms)
@@ -1470,6 +1520,13 @@ void motor_bridge_get_snapshot(MotorBridgeSnapshot *snapshot)
 {
     taskENTER_CRITICAL();
     *snapshot = state.snapshot;
+#if MOTOR_TIMING_TRACE
+    for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i) {
+        if (decoded_mask & state.feedback_valid_mask & snapshot->active_joint_mask & (1U << i)) {
+            MT_END(MT_FEEDBACK_AGE, decoded_at[i]);
+        }
+    }
+#endif
     if (state.communication_loss_latched) snapshot->fault_code = MOTOR_FAULT_COMMAND_LOSS_LATCHED;
     else if (!snapshot->fault_code && state.drive_fault_latched) snapshot->fault_code = MOTOR_FAULT_DRIVE;
     taskEXIT_CRITICAL();

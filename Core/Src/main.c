@@ -24,6 +24,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "motor_timing.h"
 #include "bsp_fdcan.h"
 /* USER CODE END Includes */
 
@@ -123,6 +124,7 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
+  motor_timing_init();
 
   /* USER CODE END SysInit */
 

@@ -1,8 +1,8 @@
 # STM32H723 micro-ROS 接口文档
 
 本文档是固件 ROS 2 接口的规范性说明，描述当前实现而非规划功能。节点名为
-`/stm32h723_motor_bridge`，通过 USB CDC 连接 micro-ROS Agent。全部实体使用
-best-effort QoS。关节顺序固定如下：
+`/stm32h723_motor_bridge`，通过 USB CDC 连接 micro-ROS Agent。话题使用
+best-effort QoS，`/stm32/motor_control` 使用默认可靠服务 QoS。关节顺序固定如下：
 
 | 索引/掩码 | 名称 | ESC ID | 反馈 ID |
 |---|---|---|---|
@@ -21,8 +21,11 @@ best-effort QoS。关节顺序固定如下：
 | Topic | 方向 | 消息类型 | 频率/触发 | 功能 |
 |---|---|---|---|---|
 | `/stm32/joint_commands` | 订阅 | `microros_stm32h723_bridge/msg/JointCommand` | 上位机周期发送 | 7 关节 MIT 控制命令 |
+| `/stm32/joint_commands_masked` | 订阅 | `microros_stm32h723_bridge/msg/JointCommandMasked` | 上位机周期发送 | 掩码 MIT，DISABLE 仍为全局停机 |
+| `/stm32/joint_commands_v2` | 订阅 | `microros_stm32h723_bridge/msg/JointCommandV2` | 上位机按租约周期发送 | 已验证的 POS_VEL 轴 |
 | `/stm32/joint_states` | 发布 | `sensor_msgs/msg/JointState` | 250 Hz（4 ms） | 位置、速度、估算力矩反馈 |
 | `/stm32/status` | 发布 | `microros_stm32h723_bridge/msg/HardwareStatus` | 250 Hz（4 ms） | 控制状态与故障码 |
+| `/stm32/motor_control_status` | 发布 | `microros_stm32h723_bridge/msg/MotorControlStatus` | 目标约 20 Hz，间隔至少 50 ms | 身份、驱动模式、租约与停机证明 |
 | `/stm32/zero_position/get` | 订阅 | `std_msgs/msg/UInt32` | 单次请求 | 按掩码读取输出轴零点偏置 |
 | `/stm32/zero_position/set` | 订阅 | `std_msgs/msg/UInt32` | 单次请求 | 按掩码将当前位置设为零点 |
 | `/stm32/zero_position/state` | 发布 | `sensor_msgs/msg/JointState` | 结果变化及每 500 ms | 返回 RID54 零点偏置 |
@@ -31,8 +34,7 @@ best-effort QoS。关节顺序固定如下：
 
 ## JointCommand
 
-消息定义位于
-`micro_ros_stm32cubemx_utils/microros_static_library/library_generation/extra_packages/microros_stm32h723_bridge/msg/JointCommand.msg`。
+版本化消息定义位于 `interfaces/microros_stm32h723_bridge/msg/JointCommand.msg`。静态库生成前由 `scripts/prepare_microros_interfaces.py` 复制到子模块。
 
 ```text
 std_msgs/Header header
@@ -159,6 +161,8 @@ date +%s
 判定：`header.stamp.sec > 0` 且与主机当前秒数大致同量级（允许秒级偏差）。
 `sec == 0` 时不要开 LeRobot / bag 采集；对齐相机帧会失败。
 安全逻辑（TRACK 100 ms → HOLD、500 ms → fault 11）用的是 MCU 本地单调时钟，**不依赖** stamp。
+
+`HardwareStatus.last_command_sequence` 在合法命令被接纳时更新，不能据此推断控制任务已经取用、CAN 已发完或电机已执行。多个命令在两次发布之间到达时，状态快照可跳过中间序号。JointState 和 HardwareStatus 的时间戳由发布回调生成，各轴反馈的接收时刻可能不同。
 
 `HardwareStatus` 字段为：
 
@@ -316,15 +320,14 @@ ros2 topic pub --once /stm32/zero_position/set std_msgs/msg/UInt32 '{data: 1}'
 
 ## micro-ROS Session 与诊断
 
-活动 session 每 1 秒执行一次最长 20 ms 的 Agent ping。该上限低于上位机默认
-100 ms JointState timeout，避免同步探测本身制造超时空档。单次失败不会销毁实体；
+活动 session 每 1 秒执行一次 Agent ping，传入的超时参数为 20 ms。单次失败不会销毁实体；
 只有连续 3 次 ping 失败才重建 session。`rclc_executor_spin_some()` 的
 `RCL_RET_TIMEOUT` 表示等待期内没有就绪数据，按正常结果处理；其他 executor 错误
-也必须连续出现 3 次才触发重建。executor 最长等待 1 ms，以保证 100 Hz
-JointCommand 输入下及时排空 USB RX 环形缓冲。该通信判定不改变 TRACK 100 ms 转 HOLD 和命令
+也必须连续出现 3 次才触发重建。executor 的 spin 等待参数为 1 ms，常规循环末尾另有
+一个 tick 的等待。实际耗时还包括传输、回调及维护操作。该通信判定不改变 TRACK 100 ms 转 HOLD 和命令
 丢失 500 ms 锁存 fault 11 的电机安全策略。
 
-USB CDC 使用异步传输。micro-ROS `write()` 将完整字节流复制到 RAM_D2 中的
+固件直接编译 `USB_DEVICE/App/microros_usb_transport.c`。可选 `MOTOR_TIMING_TRACE` 的[本地采集](./ros2-freertos-performance)不新增话题或诊断字段。USB CDC 使用异步传输。micro-ROS `write()` 将完整字节流复制到 RAM_D2 中的
 16 KiB TX 环形队列后立即返回；独立 `usbTx` 任务以最多 512 字节一批提交 CDC，
 发送完成中断通过 FreeRTOS semaphore 唤醒该任务。OTG HS IRQ 使用可调用
 `FromISR` API 的优先级 5。RX 环形队列为 8 KiB。发布周期为 4 ms（250 Hz 目标），
@@ -390,14 +393,14 @@ New endpoints (fixed-size arrays use the existing joint order):
 
 | Endpoint | Type | QoS / cadence |
 | --- | --- | --- |
-| `/stm32/joint_commands_v2` | `microros_stm32h723_bridge/msg/JointCommandV2` | best effort, keep last, expected 20 Hz |
-| `/stm32/motor_control_status` | `microros_stm32h723_bridge/msg/MotorControlStatus` | best effort, 20 Hz |
+| `/stm32/joint_commands_v2` | `microros_stm32h723_bridge/msg/JointCommandV2` | best effort, keep last, host-paced within the lease watchdog |
+| `/stm32/motor_control_status` | `microros_stm32h723_bridge/msg/MotorControlStatus` | best effort, approximately 20 Hz (at least 50 ms between publications) |
 | `/stm32/motor_control` | `microros_stm32h723_bridge/srv/MotorControl` | reliable service, nonblocking admission |
 
 The versioned message/service definitions live in `interfaces/`. Before building
 `libmicroros.a`, run `python3 scripts/prepare_microros_interfaces.py`; this overlays
-the definitions into the initialized micro-ROS submodule and ensures a publisher
-pool of at least 11 without reducing larger local pools. Regenerate the static
+the definitions into the initialized micro-ROS submodule and ensures at least
+11 publishers and 6 subscriptions without reducing larger local pools. Regenerate the static
 library with the existing Docker command after an interface or pool change. Do not reuse
 an older generated library. CI keys its cache on these versioned inputs.
 
@@ -546,21 +549,22 @@ MIT integer encoding ranges are not used as POS_VEL capability claims. This
 release implements the complete switching, admission and CAN path, exercised by
 host simulation with a qualified mask; it does not claim hardware qualification.
 
-The micro-ROS pools require at least 11 publishers / 5 subscriptions / 1 service / 1 client;
-the production application uses 6 / 4 / 1 / 0, with six executor handles. The
+The micro-ROS library is configured for 11 publishers / 6 subscriptions / 1 service / 1 client.
+The production application uses 6 / 5 / 1 / 0, with seven executor handles. The
 opt-in joint7 bench build adds five publishers and one profile-request subscription
-(11 / 5 / 1 / 0), with one additional executor handle. Static messages avoid
+(11 / 6 / 1 / 0), with one additional executor handle. Static messages avoid
 per-frame allocations. Debug/Release cross-compilation and host tests do not prove
 250 Hz timing, RTOS stack high-water marks, XRCE delivery or motor behavior on a
 board; those remain bench checks before enabling POS support.
 
-Local linked image measurements for this change (including the existing static
-RTOS heap reservation):
+Local default image measurements at `72a1814` with GCC 9.3.1, including the
+static RTOS heap reservation. See the [performance plan](./ros2-freertos-performance)
+for the seven-axis and bench builds.
 
 | Build | DTCMRAM / 128 KiB | RAM_D2 / 32 KiB | FLASH / 1 MiB |
 | --- | --- | --- | --- |
-| Debug | 122680 B (93.60%) | 26720 B (81.54%) | 179308 B |
-| Release | 122672 B (93.59%) | 26720 B (81.54%) | 139152 B |
+| Debug | 123728 B (94.40%) | 26720 B (81.54%) | 183892 B |
+| Release | 123720 B (94.39%) | 26720 B (81.54%) | 142688 B |
 
 DTCMRAM headroom is limited; a successful link does not establish runtime stack
 or heap headroom. Measure task stack high-water marks and allocator free/minimum
@@ -757,8 +761,8 @@ ceiling unless the separate supervised opt-out is explicitly selected.
 This bench-only ceiling is not production motor qualification.
 
 With the bench diagnostics, profile transaction, guard and queued STOP
-bookkeeping, local linked DTCMRAM use is 124328 bytes (Debug) / 124320 bytes
-(Release), about 94.85% of 128 KiB. This remains a static
+bookkeeping, local linked DTCMRAM use at `72a1814` is 125392 bytes (Debug) / 125376 bytes
+(Release), about 95.7% of 128 KiB. This remains a static
 link measurement; task stack high-water marks and allocator headroom still need
 hardware measurement under the intended traffic.
 
@@ -984,10 +988,10 @@ or justify overwriting its individual calibration. The diagnostic supplies no
 automatic restore, tuning or qualification decision.
 
 The 512-record ring occupies 8192 explicitly initialized NOLOAD bytes in RAM_D1,
-not DTCMRAM or the RTOS heap. Local production Debug/Release still link at
-122680/122672 DTCMRAM bytes with no trace allocation. The diagnostic bench
+outside DTCMRAM and the RTOS heap. Local default Debug/Release builds at `72a1814` use
+123728/123720 DTCMRAM bytes with no trace allocation. The diagnostic bench
 Debug/Release images, including the profile transaction, calibration readout and independent first-enable prefix,
-use 124328/124320 DTCMRAM bytes (94.85%), 12288 RAM_D1
+use 125392/125376 DTCMRAM bytes (about 95.7%), 12288 RAM_D1
 bytes, and 26720 RAM_D2 bytes. These link sizes include static reservations;
 read the runtime counters as well before drawing conclusions about headroom.
 Records contain MCU milliseconds, a tag and the
