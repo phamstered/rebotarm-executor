@@ -373,6 +373,7 @@ ros2 topic pub --once /stm32/zero_position/set std_msgs/msg/UInt32 '{data: 1}'
 有积压时后续分片共用已有唤醒，独立 `usbTx` 任务每批最多提交 512 字节给 CDC。
 每次收到发送完成中断的信号量后才释放该段空间并复查队列。OTG HS IRQ 使用可调用
 `FromISR` API 的优先级 5。RX 环形队列为 8 KiB，留一个空字节。ISR 整包入队后在空转非空时通知，无法容纳则整包拒收并计数。
+Performance 在 RX 入队、RX 读出和 TX 入队中按连续内存段做块复制。42 B 和 64 B 是常见长度的优化分支，其他长度、环尾拆分和通知规则相同。
 零超时空读直接返回，正超时复查队列并按剩余 RTOS tick 等待，接收令牌不能重新开始超时。
 会话外开始发现前丢弃旧 RX 字节，活动会话中的 ping、校时不重置队列。发布周期为 4 ms（250 Hz 目标），
 验收要求在 100 Hz JointCommand 输入下 Jetson 实收 JointState 持续高于 200 Hz。

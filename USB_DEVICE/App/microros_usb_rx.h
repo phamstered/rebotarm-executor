@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <string.h>
+#include "microros_usb_copy.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "semphr.h"
@@ -40,8 +40,8 @@ static inline bool microros_rx_push_from_isr(MicrorosUsbRx *rx, const uint8_t *d
     }
     size_t first = USB_RX_BUFFER_SIZE - tail;
     if (first > len) first = len;
-    memcpy(rx->bytes + tail, data, first);
-    if (len > first) memcpy(rx->bytes, data + first, len - first);
+    microros_usb_copy(rx->bytes + tail, data, first);
+    if (len > first) microros_usb_copy(rx->bytes, data + first, len - first);
     MT_LOG(MT_USB_RX, 0U, len, used);
 #if MOTOR_TIMING_TRACE
     if (!used) {
@@ -85,8 +85,8 @@ static inline size_t microros_rx_read(MicrorosUsbRx *rx, uint8_t *buf, size_t le
     if (len > available) len = available;
     size_t first = USB_RX_BUFFER_SIZE - head;
     if (first > len) first = len;
-    memcpy(buf, rx->bytes + head, first);
-    if (len > first) memcpy(buf + first, rx->bytes, len - first);
+    microros_usb_copy(buf, rx->bytes + head, first);
+    if (len > first) microros_usb_copy(buf + first, rx->bytes, len - first);
     __DMB();
     rx->head = (head + len) % USB_RX_BUFFER_SIZE;
     MT_LOG(MT_USB_READ, 0U, len, timeout);
