@@ -55,6 +55,9 @@
 #include <std_msgs/msg/u_int32.h>
 #include <std_msgs/msg/u_int32_multi_array.h>
 #include <sensor_msgs/msg/joint_state.h>
+#if MOTOR_COMPACT_FEEDBACK
+#include <microros_stm32h723_bridge/msg/compact_joint_state.h>
+#endif
 #include <microros_stm32h723_bridge/msg/joint_command.h>
 #include <microros_stm32h723_bridge/msg/joint_command_masked.h>
 #include <microros_stm32h723_bridge/msg/hardware_status.h>
@@ -138,6 +141,9 @@ void StartMotorControlTask(void *argument)
       } else {
         uint32_t skipped = motor_advance_deadline(&deadline, end, period);
         if (skipped) {
+#if MOTOR_TRACK_SMOOTHING
+          motor_bridge_skip_track_history();
+#endif
           motor_missed_periods += skipped;
           MT_LOG(MT_SKIP, 0U, skipped, motor_missed_periods);
         }
@@ -752,7 +758,12 @@ static uint32_t last_control_publish_ms;
 static rcl_publisher_t zero_state_publisher;
 static rcl_publisher_t zero_status_publisher;
 static rcl_publisher_t microros_diagnostics_publisher;
+#if MOTOR_COMPACT_FEEDBACK
+static microros_stm32h723_bridge__msg__CompactJointState joint_state_message;
+static uint32_t feedback_sequence;  /* Across XRCE sessions within one boot. */
+#else
 static sensor_msgs__msg__JointState joint_state_message;
+#endif
 static sensor_msgs__msg__JointState zero_state_message;
 static microros_stm32h723_bridge__msg__HardwareStatus status_message;
 static microros_stm32h723_bridge__msg__JointCommand command_message;
@@ -1104,19 +1115,12 @@ static void publish_timer_callback(rcl_timer_t *timer, int64_t last_call_time)
   motor_bridge_get_snapshot(&snapshot);
   MT_LOG(MT_SNAPSHOT, snapshot.last_command_sequence, snapshot.mode, snapshot.active_joint_mask);
   motor_bridge_get_zero_snapshot(&zero_snapshot);
-  for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
-    joint_state_message.position.data[i] = snapshot.position[i];
-    joint_state_message.velocity.data[i] = snapshot.velocity[i];
-    joint_state_message.effort.data[i] = snapshot.effort[i];
-  }
   status_message.last_command_sequence = snapshot.last_command_sequence;
   status_message.mode = snapshot.mode;
   status_message.active_joint_mask = snapshot.active_joint_mask;
   status_message.fault_code = snapshot.fault_code;
 
   int64_t epoch_ms = microros_clock_stamp(&microros_clock, microros_monotonic_ms());
-  joint_state_message.header.stamp.sec = 0;
-  joint_state_message.header.stamp.nanosec = 0;
   status_message.header.stamp.sec = 0;
   status_message.header.stamp.nanosec = 0;
   zero_state_message.header.stamp.sec = 0;
@@ -1124,13 +1128,37 @@ static void publish_timer_callback(rcl_timer_t *timer, int64_t last_call_time)
   if (epoch_ms > 0) {
     int32_t sec = (int32_t)(epoch_ms / 1000LL);
     uint32_t nanosec = (uint32_t)((epoch_ms % 1000LL) * 1000000LL);
-    joint_state_message.header.stamp.sec = sec;
-    joint_state_message.header.stamp.nanosec = nanosec;
     status_message.header.stamp.sec = sec;
     status_message.header.stamp.nanosec = nanosec;
     zero_state_message.header.stamp.sec = sec;
     zero_state_message.header.stamp.nanosec = nanosec;
   }
+
+#if MOTOR_COMPACT_FEEDBACK
+  if (++feedback_sequence == 0U) ++feedback_sequence;
+  joint_state_message.stamp = status_message.header.stamp;
+  joint_state_message.format_version =
+      microros_stm32h723_bridge__msg__CompactJointState__FORMAT_VERSION;
+  joint_state_message.boot_id = snapshot.boot_id;
+  joint_state_message.control_epoch = snapshot.control_epoch;
+  joint_state_message.sequence = feedback_sequence;
+  joint_state_message.last_command_sequence = snapshot.last_command_sequence;
+  joint_state_message.clock_generation = microros_clock.generation;
+  joint_state_message.valid_joint_mask = snapshot.valid_joint_mask;
+  for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; ++i) {
+    joint_state_message.age_ms[i] = snapshot.age_ms[i];
+    joint_state_message.position[i] = snapshot.position[i];
+    joint_state_message.velocity[i] = snapshot.velocity[i];
+    joint_state_message.effort[i] = snapshot.effort[i];
+  }
+#else
+  joint_state_message.header.stamp = status_message.header.stamp;
+  for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; ++i) {
+    joint_state_message.position.data[i] = snapshot.position[i];
+    joint_state_message.velocity.data[i] = snapshot.velocity[i];
+    joint_state_message.effort.data[i] = snapshot.effort[i];
+  }
+#endif
 
   /* Publish failures do not override the local command watchdog. */
   if (rcl_publish(&joint_state_publisher, &joint_state_message, NULL) !=
@@ -1244,6 +1272,32 @@ static void publish_timer_callback(rcl_timer_t *timer, int64_t last_call_time)
          microros_diagnostics.joint_state_publish_count, microros_diagnostics.publish_failure_count);
 }
 
+static bool init_joint_feedback(void)
+{
+#if MOTOR_COMPACT_FEEDBACK
+  _Static_assert(sizeof(joint_state_message.position) / sizeof(float) == MOTOR_BRIDGE_JOINT_COUNT,
+                 "CompactJointState must match the motor protocol");
+  return microros_stm32h723_bridge__msg__CompactJointState__init(&joint_state_message);
+#else
+  if (!sensor_msgs__msg__JointState__init(&joint_state_message) ||
+      !rosidl_runtime_c__String__Sequence__init(
+          &joint_state_message.name, MOTOR_BRIDGE_JOINT_COUNT) ||
+      !rosidl_runtime_c__float64__Sequence__init(
+          &joint_state_message.position, MOTOR_BRIDGE_JOINT_COUNT) ||
+      !rosidl_runtime_c__float64__Sequence__init(
+          &joint_state_message.velocity, MOTOR_BRIDGE_JOINT_COUNT) ||
+      !rosidl_runtime_c__float64__Sequence__init(
+          &joint_state_message.effort, MOTOR_BRIDGE_JOINT_COUNT)) {
+    return false;
+  }
+  for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
+    if (!rosidl_runtime_c__String__assign(
+            &joint_state_message.name.data[i], joint_names[i])) return false;
+  }
+  return rosidl_runtime_c__String__assign(&joint_state_message.header.frame_id, "base_link");
+#endif
+}
+
 static bool init_ros_messages(void)
 {
 #if MOTOR_BENCH_JOINT7_POSVEL
@@ -1267,7 +1321,7 @@ static bool init_ros_messages(void)
   bench_profile_status_message.data.data = bench_profile_status_words;
   bench_profile_status_message.data.capacity = MOTOR_BENCH_PROFILE_STATUS_WORDS;
 #endif
-  if (!sensor_msgs__msg__JointState__init(&joint_state_message) ||
+  if (!init_joint_feedback() ||
       !sensor_msgs__msg__JointState__init(&zero_state_message) ||
       !microros_stm32h723_bridge__msg__HardwareStatus__init(&status_message) ||
       !microros_stm32h723_bridge__msg__JointCommand__init(&command_message) ||
@@ -1284,14 +1338,6 @@ static bool init_ros_messages(void)
     return false;
   }
   if (!rosidl_runtime_c__String__Sequence__init(
-          &joint_state_message.name, MOTOR_BRIDGE_JOINT_COUNT) ||
-      !rosidl_runtime_c__float64__Sequence__init(
-          &joint_state_message.position, MOTOR_BRIDGE_JOINT_COUNT) ||
-      !rosidl_runtime_c__float64__Sequence__init(
-          &joint_state_message.velocity, MOTOR_BRIDGE_JOINT_COUNT) ||
-      !rosidl_runtime_c__float64__Sequence__init(
-          &joint_state_message.effort, MOTOR_BRIDGE_JOINT_COUNT) ||
-      !rosidl_runtime_c__String__Sequence__init(
           &zero_state_message.name, MOTOR_BRIDGE_JOINT_COUNT) ||
       !rosidl_runtime_c__float64__Sequence__init(
           &zero_state_message.position, MOTOR_BRIDGE_JOINT_COUNT) ||
@@ -1303,13 +1349,9 @@ static bool init_ros_messages(void)
   }
   for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
     if (!rosidl_runtime_c__String__assign(
-            &joint_state_message.name.data[i], joint_names[i])) return false;
-    if (!rosidl_runtime_c__String__assign(
             &zero_state_message.name.data[i], joint_names[i])) return false;
   }
   return rosidl_runtime_c__String__assign(
-           &joint_state_message.header.frame_id, "base_link") &&
-         rosidl_runtime_c__String__assign(
            &status_message.header.frame_id, "base_link") &&
          rosidl_runtime_c__String__assign(&motor_control_message.header.frame_id, "base_link") &&
          rosidl_runtime_c__String__assign(
@@ -1442,8 +1484,13 @@ void StartMicrorosTask(void *argument)
           "/stm32/zero_position/set") == RCL_RET_OK;
       joint_publisher_ready = rclc_publisher_init_best_effort(
           &joint_state_publisher, &node,
+#if MOTOR_COMPACT_FEEDBACK
+          ROSIDL_GET_MSG_TYPE_SUPPORT(microros_stm32h723_bridge, msg, CompactJointState),
+          "/stm32/joint_states_compact") == RCL_RET_OK;
+#else
           ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, JointState),
           "/stm32/joint_states") == RCL_RET_OK;
+#endif
       status_publisher_ready = rclc_publisher_init_best_effort(
           &status_publisher, &node,
           ROSIDL_GET_MSG_TYPE_SUPPORT(microros_stm32h723_bridge, msg, HardwareStatus),

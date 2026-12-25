@@ -11,7 +11,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
 from std_msgs.msg import UInt32MultiArray
 
-from session_load_metrics import Acknowledgements, Gap, LABELS, check_diagnostics
+from session_load_metrics import Acknowledgements, CONTROL_PROTOCOL, Gap, LABELS, check_diagnostics
 
 
 class SessionLoadTest(Node):
@@ -59,8 +59,8 @@ class SessionLoadTest(Node):
     def check_control(self):
         msg = self.control
         self.check_output(msg)
-        if (not msg.boot_id or msg.protocol_version != 2 or msg.enabled_joint_mask or
-                msg.owner_source_id or msg.lease_id or msg.switching):
+        if (not msg.boot_id or not msg.control_epoch or msg.protocol_version != CONTROL_PROTOCOL or
+                msg.enabled_joint_mask or msg.owner_source_id or msg.lease_id or msg.switching):
             raise RuntimeError('incompatible status, active output or another control owner')
 
     def on_diagnostics(self, message):

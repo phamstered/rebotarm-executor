@@ -2,7 +2,7 @@
 
 **第一阶段用现有硬件，保持主机 100 Hz、电机 250 Hz、ROS 反馈 250 Hz。** 先缩短命令在 USB 和控制任务中的等待，再让主机读到更新的反馈。第二阶段独立验证主机 200 Hz、250 Hz。本轮 P0 到 P4 均使用现有 FDCAN1，不改变物理接线。
 
-下文区分原始基线、已实现的测量和待验证目标。核查基线为[固件 72a1814](https://github.com/phamstered/rebotarm-executor/tree/72a1814)、[USB 子模块 a010c23](https://github.com/phamstered/micro_ros_stm32cubemx_utils/tree/a010c23) 和 [ROS 2 d5db167](https://github.com/phamstered/rebotarm-ros2-stack/tree/d5db167)。相较上次分析的 ROS 2 版本，新增了[复位后旧控制器释放前的核验](https://github.com/phamstered/rebotarm-ros2-stack/compare/a923e1e...d5db167)，稳态控制路径未变。现行行为见 [ROS 2 接口](./ros2-interface)。
+下文区分原始基线、已实现的 P0 至 P4、离线验证和待实测的硬件目标。核查基线为[固件 72a1814](https://github.com/phamstered/rebotarm-executor/tree/72a1814)、[USB 子模块 a010c23](https://github.com/phamstered/micro_ros_stm32cubemx_utils/tree/a010c23) 和 [ROS 2 d5db167](https://github.com/phamstered/rebotarm-ros2-stack/tree/d5db167)。相较上次分析的 ROS 2 版本，新增了[复位后旧控制器释放前的核验](https://github.com/phamstered/rebotarm-ros2-stack/compare/a923e1e...d5db167)，稳态控制路径未变。现行行为见 [ROS 2 接口](./ros2-interface)。
 
 ## 一、用什么衡量提升
 
@@ -93,7 +93,7 @@ CAN RX 中断 → 带时间戳的队列 → 电机任务 ← 安全任务与看�
 
 ## 四、主机升频与可选优化
 
-| 现有约束 | 实施建议 |
+| 优化前的约束 | 实施与验收要点 |
 |---|---|
 | [JointState 回调](https://github.com/phamstered/rebotarm-ros2-stack/blob/d5db167/src/plugin/microros_stm32h723_bridge/src/micro_ros_system.cpp#L788-L825)逐帧构造名称映射 | 缓存验证过的索引，每帧检查名称和长度，重排时重建，缺失、重复和非有限值拒收。量化锁等待与分配次数 |
 | [重力补偿](https://github.com/phamstered/rebotarm-ros2-stack/blob/d5db167/src/plugin/microros_stm32h723_bridge/src/gravity_compensation_controller.cpp#L178-L216)每拍申请向量并复制参数 | 预分配控制器和模型工作区，参数通过一致快照传递。状态 JSON 在锁外格式化，保留发布终检与复位互斥 |
@@ -101,11 +101,40 @@ CAN RX 中断 → 带时间戳的队列 → 电机任务 ← 安全任务与看�
 | [静止判定](https://github.com/phamstered/rebotarm-ros2-stack/blob/d5db167/src/plugin/microros_stm32h723_bridge/scripts/trajectory_drive_guard.py#L101-L111)需至少 250 ms 样本，[队列](https://github.com/phamstered/rebotarm-ros2-stack/blob/d5db167/src/plugin/microros_stm32h723_bridge/scripts/trajectory_drive_guard.py#L171-L172)最多 100 帧 | 离线等间隔零运动输入下，250 Hz 跨 396 ms，通过。400 Hz 跨 247.5 ms、500 Hz 跨 198 ms，均失败。默认保留 ROS 反馈 250 Hz。若另行提频，按时间保留有界历史，500 Hz 至少需 126 帧并留抖动余量，不缩短静止证明 |
 | [主机状态超时](https://github.com/phamstered/rebotarm-ros2-stack/blob/d5db167/src/plugin/microros_stm32h723_bridge/urdf/rebotarm.arm.micro_ros.xacro#L14-L34)该机械臂配置为 500 ms | 单独测主机回调到 read 的年龄，勿与 MCU 的 TRACK 超时混用。六轴 0x3F 和含夹爪 0x7F 分开测 |
 
-保持 JTC 状态发布、Action 监测、ROS 反馈频率不变，每次只调控制器 update rate。先在模拟 MCU 下测 MIT 加重力补偿、POS_VEL 和切换，再用相同轨迹做受控对照。[现有轨迹冒烟测试](https://github.com/phamstered/rebotarm-ros2-stack/blob/d5db167/src/plugin/microros_stm32h723_bridge/test/smoke_trajectory_profiles.py#L160-L189)稳态只要求 1 秒至少 60 帧、最大间隔小于 150 ms。升频另验连续 60 s 实发频率偏差在目标的 ±5% 内，记录每拍间隔 P99、命令应用率和反馈年龄。如升频只增加覆盖或尾延迟，退回上一档。
+### P3 受管控制
 
-**紧凑反馈仅在序列化或 USB 排队占主要成本时引入。** 三组七轴数值从 float64 换为 float32，可从 168 B 降到 84 B。整包收益须计入时间、轴顺序、有效掩码、各轴年龄、序号、对齐和 XRCE 开销，实测每秒字节与 CPU。先用回放验证等价性，部署时由 Jetson 复原原有 JointState，避免两套高频流长期并发。保留 HardwareStatus 和 MotorControlStatus 的停机、身份与故障证据。改接口时同步固件、ROS 2、桌面及三端文档，核算实体池并重建静态库。
+[主机变更](https://github.com/phamstered/rebotarm-ros2-stack/pull/164)已缓存关节映射、复用重力工作区并缩短状态查询持锁时间。稳定布局回调和重力模型各预热后执行 10,000 次，观测到的 C++ operator new 调用为零，测试不覆盖 DDS、Eigen 的 C 分配和整个控制周期。受管 MIT 与 POS_VEL 可选择 `--control-rate-hz=200` 或 `--control-rate-hz=250`。默认 100 Hz。启动后用 `ros2 param get /controller_manager update_rate` 读回。
 
-**轨迹平滑先按 CAN 发帧时刻计算。** 当前逐帧目标没有未来轨迹点。仅有当前目标时使用受限斜坡并量化附加滞后。有显式时间化轨迹段时再试前瞻插补，禁止无界外推。POS_VEL 的 velocity_limit 是速度上限，不能当作有符号轨迹导数。停机、HOLD、所有权变更或超时立即丢弃插补状态。只有额外的本地算法真的消费 1 ms 中间结果，才单独评估定时器触发的 1 kHz 计算。
+保持 JTC 状态发布、Action 监测、ROS 反馈频率不变，每次只调控制器 update rate。先在模拟 MCU 下测 MIT 加重力补偿、POS_VEL 和切换，再用相同轨迹做受控对照。[原始轨迹冒烟测试](https://github.com/phamstered/rebotarm-ros2-stack/blob/d5db167/src/plugin/microros_stm32h723_bridge/test/smoke_trajectory_profiles.py#L160-L189)稳态只要求 1 秒至少 60 帧、最大间隔小于 150 ms。升频另验连续 60 s 实发频率偏差在目标的 ±5% 内，记录每拍间隔 P99、命令应用率和反馈年龄。如升频只增加覆盖或尾延迟，退回上一档。
+
+在隔离 ARM64 Humble 环境中，真实控制器、JTC 和插件对模拟 MCU 执行目标后各测 60 秒。下表为接收端观测，含 Python 和容器调度。250 Hz 下 MIT 的最长间隔明显高于 100 Hz，当前保留原始默认配置。
+
+| 目标 Hz | MIT 实收 Hz | MIT 间隔 P99 / 最大 ms | POS_VEL 实收 Hz | POS_VEL 间隔 P99 / 最大 ms |
+|---|---:|---:|---:|---:|
+| 100 | 100.00 | 14.82 / 17.10 | 100.00 | 14.82 / 17.11 |
+| 200 | 200.01 | 7.49 / 12.22 | 200.00 | 7.51 / 20.73 |
+| 250 | 249.82 | 6.36 / 44.67 | 250.00 | 6.10 / 20.74 |
+
+### P4 构建与验证
+
+两个选项独立且默认关闭。先按仓库 README 更新接口和 micro-ROS 静态库。每次用独立目录对比，保留同一版默认固件用于回退。
+
+```bash
+cmake --preset Debug -B build/SmoothDebug -DMOTOR_TRACK_SMOOTHING=ON
+cmake --build build/SmoothDebug
+cmake --preset Debug -B build/CompactDebug -DMOTOR_COMPACT_FEEDBACK=ON
+cmake --build build/CompactDebug
+cmake --preset Release -B build/SmoothCompactRelease -DMOTOR_TRACK_SMOOTHING=ON -DMOTOR_COMPACT_FEEDBACK=ON
+cmake --build build/SmoothCompactRelease
+```
+
+使用 GCC 9.3.1、重建后的 Humble 静态库，普通 Debug 和 Release 的 DTCMRAM 链接占用均为 123856 B。仅平滑为 123952 B，仅紧凑为 124760 B，两者均开启为 124856 B。叠加 DWT 和七轴配置为 125216 B，余 5856 B，额外占用 231712 B RAM_D1。这些数值不能推断运行时堆和栈安全余量。
+
+**[紧凑反馈](./ros2-interface#紧凑反馈)仅在序列化或 USB 排队占主要成本时采用。** 三组七轴数值从 float64 换为 float32，可从 168 B 降到 84 B。整包收益须计入时间、轴顺序、有效掩码、各轴年龄、序号、对齐和 XRCE 开销，实测每秒字节与 CPU。先用回放验证等价性，部署时由 Jetson 复原原有 JointState，避免两套高频流长期并发。保留 HardwareStatus 和 MotorControlStatus 的停机、身份与故障证据。改接口时同步固件、ROS 2、桌面及三端文档，核算实体池并重建静态库。
+
+对 Debug ELF 的 ARM 发布回调注入相同七轴快照和时钟，运行所链接的 micro-CDR 序列化函数，标准载荷 320 B，紧凑载荷 132 B。Humble 端含 4 B 封装分别为 324 B 和 136 B，反序列化后逐字段核对通过。每秒成功发布 250 次时，单条高频反馈流的理论净载荷减少 47000 B/s。未计 XRCE、分片、USB、状态等其他消息或 Jetson 转换成本。转换器接入模拟 MCU 后，250 Hz 设置下两组 60 秒受管控制分别实收 250.00 Hz 和 249.99 Hz。与上表测试的低频控制状态节奏有差异，不能据此归因延迟变化。
+
+**[TRACK 位置平滑](./ros2-interface#track-位置平滑)仅在 CAN 发帧时计算。** 首个有效点直接使用，后续新点在上次输出和当前目标之间取中点，下一拍目标不变则精确到达。模拟 CAN 中目标从 0.25 变为 1.25 rad，首拍编码 0.75 rad。若下一拍改为 −0.25 rad，改从 0.75 走到 0.25 rad，维持 −0.25 时下一拍完成。恒定阶跃多一拍约 4 ms，连续等步长变化的稳态落后约一个步长。以上为目标值，电机运动还受编码、控制律和负载影响。POS_VEL 速度上限保持不变。比较时记录位置阶跃与附加滞后、跟踪误差、停止时间。任一保护或跟踪表现退化时，安全停机后恢复上一配置。
 
 ## 五、验收与回退
 

@@ -38,6 +38,15 @@ if(MOTOR_TIMING_TRACE)
     add_compile_definitions(MOTOR_TIMING_TRACE=1)
 endif()
 
+option(MOTOR_TRACK_SMOOTHING "Apply a two-step ramp to enabled TRACK positions" OFF)
+if(MOTOR_TRACK_SMOOTHING)
+    add_compile_definitions(MOTOR_TRACK_SMOOTHING=1)
+endif()
+option(MOTOR_COMPACT_FEEDBACK "Replace the high-rate JointState with CompactJointState" OFF)
+if(MOTOR_COMPACT_FEEDBACK)
+    add_compile_definitions(MOTOR_COMPACT_FEEDBACK=1)
+endif()
+
 # Enable CMake support for ASM and C languages
 enable_language(C ASM)
 

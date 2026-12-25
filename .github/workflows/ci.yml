@@ -13,7 +13,7 @@
 #   - flash / ST-Link / OpenOCD
 #   - hardware bring-up
 #   - micro-ROS agent / live XRCE session
-#   - Release build (Debug only for this workflow)
+#   - physical latency and stack high-water marks
 #
 # Upcoming: switch this job to ghcr.io/phamstered/rebotarm-executor-ci@sha256:<digest>
 # (see docker/ci/ and .github/workflows/ci-image.yml); do not switch until the image exists.
@@ -70,6 +70,17 @@ jobs:
           /tmp/motor-bridge-v2-test
           cc -std=c11 -Wall -Wextra -Werror -Iscripts/host_stubs -IUser scripts/test_motor_stop_fifo.c User/motor_control_v2.c User/damiao_protocol.c -lm -o /tmp/motor-stop-fifo-test
           /tmp/motor-stop-fifo-test
+
+      - name: TRACK ramp and actual feedback ages
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -Iscripts/host_stubs -IUser -fsanitize=address,undefined \
+            -DMOTOR_TRACK_SMOOTHING=1 -DMOTOR_COMPACT_FEEDBACK=1 scripts/test_motor_stop_fifo.c \
+            User/motor_control_v2.c User/damiao_protocol.c -lm -o /tmp/motor-track-test
+          /tmp/motor-track-test
+          cc -std=c11 -Wall -Wextra -Werror -Iscripts/host_stubs -IUser -DMOTOR_POSVEL_URDF_PROFILE=1 \
+            -DMOTOR_TRACK_SMOOTHING=1 -DMOTOR_COMPACT_FEEDBACK=1 scripts/test_motor_bridge_v2.c \
+            User/motor_control_v2.c User/damiao_protocol.c -lm -o /tmp/motor-experimental-v2
+          /tmp/motor-experimental-v2
 
       - name: Joint7 bench guards (no hardware)
         run: |
@@ -142,6 +153,23 @@ jobs:
           cmake --build build/PosVelSevenDebug
           cmake --preset Release -B build/PosVelSevenRelease -DMOTOR_POSVEL_URDF_PROFILE=ON
           cmake --build build/PosVelSevenRelease
+
+      - name: Build combined experimental features
+        run: |
+          for build in Debug Release; do
+            cmake --preset "$build" -B "build/Experimental$build" -DMOTOR_TRACK_SMOOTHING=ON \
+              -DMOTOR_COMPACT_FEEDBACK=ON -DMOTOR_TIMING_TRACE=ON -DMOTOR_POSVEL_URDF_PROFILE=ON
+            cmake --build "build/Experimental$build"
+          done
+
+      - name: Check mutually exclusive feedback endpoints
+        run: |
+          for profile in Debug ExperimentalDebug ExperimentalRelease; do
+            expected=/stm32/joint_states
+            if [ "$profile" != Debug ]; then expected=/stm32/joint_states_compact; fi
+            actual=$(arm-none-eabi-strings "build/$profile/rebotarm_executor.elf" | grep -Ex '/stm32/joint_states(_compact)?')
+            test "$actual" = "$expected"
+          done
 
       - name: Confirm artifact
         run: test -f build/Debug/rebotarm_executor.elf

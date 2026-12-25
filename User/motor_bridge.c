@@ -111,6 +111,18 @@ typedef struct {
     float hold_position[MOTOR_BRIDGE_JOINT_COUNT];
     uint8_t drive_status[MOTOR_BRIDGE_JOINT_COUNT];
     uint32_t feedback_valid_mask;
+#if MOTOR_COMPACT_FEEDBACK
+    uint32_t observed_feedback_mask;
+#endif
+#if MOTOR_TRACK_SMOOTHING
+    struct {
+        uint64_t boot_id, owner;
+        uint32_t epoch, lease, selected, valid, last_tick;
+        bool v2, masked;
+        float requested[MOTOR_BRIDGE_JOINT_COUNT];
+        float output[MOTOR_BRIDGE_JOINT_COUNT];
+    } track;
+#endif
     MotorBridgeZeroSnapshot zero_snapshot;
     uint8_t zero_pending_operation;
     uint32_t zero_pending_mask;
@@ -118,6 +130,78 @@ typedef struct {
 } MotorBridgeState;
 
 static MotorBridgeState state;
+#if MOTOR_TRACK_SMOOTHING
+static void reset_track(void)
+{
+    state.track.valid = 0U;
+}
+
+void motor_bridge_skip_track_history(void)
+{
+    taskENTER_CRITICAL();
+    reset_track();
+    taskEXIT_CRITICAL();
+}
+
+static void prepare_track(uint32_t selected, uint32_t now)
+{
+    if (state.track.boot_id != state.control.boot_id ||
+        state.track.epoch != state.control.control_epoch ||
+        state.track.owner != state.control.owner_source_id ||
+        state.track.lease != state.control.lease_id ||
+        state.track.selected != selected || state.track.v2 != state.using_v2 ||
+        state.track.masked != state.using_masked_mit ||
+        now - state.track.last_tick >= 2U * MOTOR_BRIDGE_CONTROL_PERIOD_MS) {
+        reset_track();
+    }
+    state.track.boot_id = state.control.boot_id;
+    state.track.epoch = state.control.control_epoch;
+    state.track.owner = state.control.owner_source_id;
+    state.track.lease = state.control.lease_id;
+    state.track.selected = selected;
+    state.track.v2 = state.using_v2;
+    state.track.masked = state.using_masked_mit;
+    state.track.last_tick = now;
+}
+
+/* Called only at a real, fully enabled send opportunity. A new position
+ * moves halfway from the previous submitted setpoint. A repeated position
+ * finishes the ramp, even if the host advances the sequence every period.
+ * An enqueue failure discards the entire batch's history via set_mode(). */
+static float track_position(uint32_t i, float target, uint32_t now)
+{
+    uint32_t bit = 1U << i;
+    if (state.snapshot.mode != MOTOR_MODE_TRACK ||
+        now - state.last_command_ms > COMMAND_TIMEOUT_MS ||
+        now - state.received_feedback_ms[i] > FEEDBACK_TIMEOUT_MS ||
+        (!state.using_v2 && (state.command.kp[i] == 0.0f ||
+         target < motor_limits[i].p_min || target > motor_limits[i].p_max))) {
+        state.track.valid &= ~bit;
+        return target;
+    }
+    float output = target;
+    if ((state.track.valid & bit) && target != state.track.requested[i]) {
+        float previous = state.track.output[i];
+        output = previous * 0.5f + target * 0.5f;
+        /* Keep even subnormal rounding inside the two admitted endpoints. */
+        if (output < previous && output < target) output = previous < target ? previous : target;
+        if (output > previous && output > target) output = previous > target ? previous : target;
+    }
+    state.track.requested[i] = target;
+    state.track.output[i] = output;
+    state.track.valid |= bit;
+    return output;
+}
+
+static void reset_expired_track(uint32_t now)
+{
+    if (now - state.last_command_ms > COMMAND_TIMEOUT_MS) reset_track();
+}
+#else
+#define reset_track() ((void)0)
+#define reset_expired_track(now) ((void)0)
+#endif
+
 static DamiaoMotorState motor_state[MOTOR_BRIDGE_JOINT_COUNT];
 #if MOTOR_BENCH_JOINT7_POSVEL
 /* Retained as a global ELF symbol for read-only SWD inspection after startup. */
@@ -406,6 +490,7 @@ static bool runtime_register_send(uint8_t axis, uint8_t rid, bool write, uint32_
 
 static void request_disable(void)
 {
+    reset_track();
     state.seed_lease = 0U;
     state.seed_waiting = state.seed_complete = false;
     state.seed_mask = state.seed_enable_sent = state.seed_enabled_seen = 0U;
@@ -483,6 +568,7 @@ static void set_mode(uint8_t mode)
 {
     if (mode == MOTOR_MODE_DISABLE) motor_v2_disable(&state.control);
     if (state.snapshot.mode != mode) {
+        reset_track();
 #if MOTOR_BENCH_JOINT7_POSVEL
         if (mode == MOTOR_MODE_DISABLE) {
             motor_bench_trace_trigger(&motor_bench_trace_meta, motor_bench_trace_records,
@@ -585,6 +671,10 @@ static void finish_zero_request(uint32_t success_mask, uint32_t failure_mask,
 {
     taskENTER_CRITICAL();
     uint32_t completed_ms = HAL_GetTick();
+#if MOTOR_COMPACT_FEEDBACK
+    /* The watchdog grace period is not a new measurement. */
+    state.observed_feedback_mask = 0U;
+#endif
     for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
         if ((state.feedback_valid_mask & (1UL << i)) != 0U) {
             /* Maintenance owns the RX queue while it runs. Give the normal
@@ -801,6 +891,7 @@ static bool accept_mit_command(const MotorBridgeCommand *command, uint32_t mask,
         } else if (!state.communication_loss_latched) state.snapshot.fault_code = fault;
         taskEXIT_CRITICAL(); return false;
     }
+    reset_expired_track(now_ms);
     state.command = *command;
     if (disable) {
 #if MOTOR_BENCH_JOINT7_POSVEL
@@ -884,6 +975,7 @@ bool motor_bridge_accept_command_v2(const MotorCommandV2 *command, uint32_t now_
             state.seed_mask = state.seed_enable_sent = state.seed_enabled_seen = 0U;
         }
         state.have_disable = false;
+        reset_expired_track(now_ms);
         state.command_v2 = *command;
         state.using_v2 = true;
         state.have_command = true;
@@ -1088,6 +1180,14 @@ static uint32_t consume_feedback(uint32_t now_ms)
                 }
                 DamiaoFeedback feedback;
                 damiao_decode_sensor_feedback(data, &motor_limits[i], &feedback);
+#if MOTOR_TRACK_SMOOTHING
+                /* An off/on pair may arrive between two control deadlines. */
+                if ((state.track.selected & (1U << i)) &&
+                    (feedback.status_code != DAMIAO_STATUS_ENABLED ||
+                     received_ms - state.received_feedback_ms[i] > FEEDBACK_TIMEOUT_MS)) {
+                    reset_track();
+                }
+#endif
                 state.snapshot.position[i] = feedback.pos;
                 state.snapshot.velocity[i] = feedback.vel;
                 state.snapshot.effort[i] = feedback.torq;
@@ -1100,6 +1200,9 @@ static uint32_t consume_feedback(uint32_t now_ms)
 #endif
                 bool finite = isfinite(feedback.pos) &&
                     isfinite(feedback.vel) && isfinite(feedback.torq);
+#if MOTOR_COMPACT_FEEDBACK
+                state.observed_feedback_mask |= 1U << i;
+#endif
                 if (finite) state.feedback_valid_mask |= (1UL << i);
                 else state.feedback_valid_mask &= ~(1UL << i);
                 state.drive_status[i] = feedback.status_code;
@@ -1230,6 +1333,34 @@ static void service_stop(uint32_t now_ms)
     }
 }
 
+static void enforce_watchdogs(uint32_t now_ms)
+{
+    for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
+        if ((state.feedback_valid_mask & (1UL << i)) != 0U &&
+            (uint32_t)(now_ms - state.snapshot.last_feedback_ms[i]) >
+                FEEDBACK_TIMEOUT_MS) {
+            state.feedback_valid_mask &= ~(1UL << i);
+            state.snapshot.feedback_valid = false;
+            state.snapshot.fault_code = MOTOR_FAULT_FEEDBACK_TIMEOUT;
+            set_mode(MOTOR_MODE_DISABLE);
+        }
+    }
+    motor_v2_watchdog(&state.control, now_ms);
+    if (state.have_command) {
+        uint32_t age = now_ms - state.last_command_ms;
+        if (state.snapshot.mode == MOTOR_MODE_TRACK && age > COMMAND_TIMEOUT_MS) {
+            set_mode(MOTOR_MODE_HOLD);
+        }
+        if (state.snapshot.mode != MOTOR_MODE_DISABLE &&
+            age > COMMAND_LOSS_LATCH_MS) {
+            state.communication_loss_latched = true;
+            motor_v2_fault(&state.control);
+            state.snapshot.fault_code = MOTOR_FAULT_COMMAND_LOSS_LATCHED;
+            set_mode(any_motor_enabled() ? MOTOR_MODE_HOLD : MOTOR_MODE_DISABLE);
+        }
+    }
+}
+
 static void control_step_locked(uint32_t now_ms)
 {
     uint8_t data[DAMIAO_DLC];
@@ -1255,6 +1386,11 @@ static void control_step_locked(uint32_t now_ms)
         motor_bench_profile_step(&motor_bench_profile, &environment, now_ms,
                                   bench_profile_send, NULL);
     }
+#endif
+#if MOTOR_TRACK_SMOOTHING
+    /* The safety task can run just after this deadline. Never use that
+     * scheduling gap to finish a ramp after command or feedback expiry. */
+    if (state.snapshot.mode == MOTOR_MODE_TRACK) enforce_watchdogs(now_ms);
 #endif
     /* A fault decoded at the deadline must not wait for the following beat. */
     if (state.disable_pending && !stop_attempted) (void)send_disable();
@@ -1401,6 +1537,7 @@ static void control_step_locked(uint32_t now_ms)
         }
     }
     if (!all_enabled) {
+        reset_track();
         /* The seven disabled-axis polls can leave just one of eight slots.
          * Admit a whole MIT batch or none. Recompute it after STOP, feedback
          * and timeout checks every tick, without saving deferred commands. */
@@ -1444,22 +1581,29 @@ static void control_step_locked(uint32_t now_ms)
     }
 
 
+#if MOTOR_TRACK_SMOOTHING
+    prepare_track(selected, now_ms);
+#endif
     motor_timing_select(state.snapshot.last_command_sequence, state.snapshot.mode, selected);
 #if MOTOR_TIMING_TRACE
     uint32_t queued = 0U;
 #endif
     for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
         if (!(selected & (1U << i))) continue;
+        float position = state.using_v2 ? state.command_v2.position[i] : state.command.position[i];
+#if MOTOR_TRACK_SMOOTHING
+        position = track_position(i, position, now_ms);
+#endif
         if (state.using_v2) {
             damiao_encode_pos_vel_cmd(state.snapshot.mode == MOTOR_MODE_HOLD ?
-                state.hold_position[i] : state.command_v2.position[i],
+                state.hold_position[i] : position,
                 state.command_v2.velocity_limit[i], data);
         } else if (state.snapshot.mode == MOTOR_MODE_HOLD) {
             damiao_encode_mit_cmd(state.hold_position[i], 0.0f, mit_feedforward(i, now_ms),
                                   state.command.kp[i], state.command.kd[i],
                                   &motor_limits[i], data);
         } else {
-            damiao_encode_mit_cmd(state.command.position[i],
+            damiao_encode_mit_cmd(position,
                                   state.command.velocity[i],
                                   mit_feedforward(i, now_ms), state.command.kp[i],
                                   state.command.kd[i], &motor_limits[i], data);
@@ -1523,6 +1667,7 @@ void motor_bridge_service_events(uint32_t now_ms)
 bool motor_bridge_control_step(uint32_t now_ms)
 {
     if (state.zero_snapshot.busy) {
+        reset_track();
         process_zero_request();
         return true;
     }
@@ -1559,30 +1704,7 @@ void motor_bridge_safety_step(uint32_t now_ms)
         taskEXIT_CRITICAL();
         return;
     }
-    for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
-        if ((state.feedback_valid_mask & (1UL << i)) != 0U &&
-            (uint32_t)(now_ms - state.snapshot.last_feedback_ms[i]) >
-                FEEDBACK_TIMEOUT_MS) {
-            state.feedback_valid_mask &= ~(1UL << i);
-            state.snapshot.feedback_valid = false;
-            state.snapshot.fault_code = MOTOR_FAULT_FEEDBACK_TIMEOUT;
-            set_mode(MOTOR_MODE_DISABLE);
-        }
-    }
-    motor_v2_watchdog(&state.control, now_ms);
-    if (state.have_command) {
-        uint32_t age = now_ms - state.last_command_ms;
-        if (state.snapshot.mode == MOTOR_MODE_TRACK && age > COMMAND_TIMEOUT_MS) {
-            set_mode(MOTOR_MODE_HOLD);
-        }
-        if (state.snapshot.mode != MOTOR_MODE_DISABLE &&
-            age > COMMAND_LOSS_LATCH_MS) {
-            state.communication_loss_latched = true;
-            motor_v2_fault(&state.control);
-            state.snapshot.fault_code = MOTOR_FAULT_COMMAND_LOSS_LATCHED;
-            set_mode(any_motor_enabled() ? MOTOR_MODE_HOLD : MOTOR_MODE_DISABLE);
-        }
-    }
+    enforce_watchdogs(now_ms);
     taskEXIT_CRITICAL();
 }
 
@@ -1590,6 +1712,22 @@ void motor_bridge_get_snapshot(MotorBridgeSnapshot *snapshot)
 {
     taskENTER_CRITICAL();
     *snapshot = state.snapshot;
+#if MOTOR_COMPACT_FEEDBACK
+    const uint32_t now = HAL_GetTick();
+    snapshot->boot_id = state.control.boot_id;
+    snapshot->control_epoch = state.control.control_epoch;
+    snapshot->valid_joint_mask = 0U;
+    for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; ++i) {
+        const uint32_t bit = 1U << i;
+        const uint32_t age = (state.observed_feedback_mask & bit) ?
+            now - state.received_feedback_ms[i] : UINT32_MAX;
+        snapshot->age_ms[i] = age < UINT16_MAX ? (uint16_t)age : UINT16_MAX;
+        if (!state.zero_snapshot.busy && (state.feedback_valid_mask & bit) &&
+            age <= FEEDBACK_TIMEOUT_MS) {
+            snapshot->valid_joint_mask |= bit;
+        }
+    }
+#endif
 #if MOTOR_TIMING_TRACE
     for (uint32_t i = 0; i < MOTOR_BRIDGE_JOINT_COUNT; ++i) {
         if (decoded_mask & state.feedback_valid_mask & snapshot->active_joint_mask & (1U << i)) {

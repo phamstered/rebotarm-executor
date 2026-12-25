@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 import unittest
+from pathlib import Path
 
-from session_load_metrics import Acknowledgements, Gap, MASK, check_diagnostics
+from session_load_metrics import Acknowledgements, CONTROL_PROTOCOL, Gap, MASK, check_diagnostics
 
 
 class LoadMetricsTest(unittest.TestCase):
+    def test_runtime_protocol_matches_firmware(self):
+        source = (Path(__file__).resolve().parents[1] / 'Core/Src/freertos.c').read_text()
+        self.assertIn(f'motor_control_message.protocol_version = {CONTROL_PROTOCOL};', source)
+
     def test_ack_sequence_rollover_and_snapshot_skip(self):
         acks = Acknowledgements(MASK - 1, 0)
         self.assertEqual(acks.issue(.004), MASK)

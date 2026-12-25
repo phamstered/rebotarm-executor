@@ -11,6 +11,9 @@ LABELS = (
     'clock_state', 'clock_age_ms', 'clock_successes', 'clock_failures',
     'clock_duration_ms', 'max_clock_duration_ms', 'clock_generation', 'clock_correction_ms')
 MASK = 0xffffffff
+# MotorControlStatus.PROTOCOL_VERSION describes the original layout. The
+# firmware publishes the masked-command capability in the runtime field.
+CONTROL_PROTOCOL = 4
 
 
 def check_diagnostics(data, before=None, previous=None):
