@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Adapted for this board from micro_ros_stm32cubemx_utils at a010c23,
  * extra_sources/microros_transports/usb_cdc_transport.c. See LICENSE and
- * NOTICE in the pinned submodule. Local changes include optional DWT hooks.
+ * NOTICE in the pinned submodule. Local changes include DWT hooks and event-driven RX.
  */
 #include "motor_timing.h"
 #include <rmw_microros/rmw_microros.h>
@@ -11,6 +11,8 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "semphr.h"
+#include "microros_usb_rx.h"
+#include "microros_usb_transport.h"
 #include "usbd_cdc_if.h"
 #include "usbd_cdc.h"
 
@@ -34,7 +36,6 @@ static int8_t CDC_Receive_HS(uint8_t* Buf, uint32_t *Len);
 static uint8_t line_coding[7] = {0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08};
 
 // --- micro-ROS Transports ---
-#define USB_RX_BUFFER_SIZE 8192U
 #define USB_TX_BUFFER_SIZE 16384U
 #define USB_TX_CHUNK_SIZE 512U
 #define USB_TX_COMPLETE_TIMEOUT_MS 100U
@@ -53,8 +54,7 @@ static StaticSemaphore_t tx_complete_semaphore_storage;
 static SemaphoreHandle_t tx_data_semaphore;
 static SemaphoreHandle_t tx_complete_semaphore;
 static TaskHandle_t tx_task_handle;
-static volatile size_t it_head;
-static volatile size_t it_tail;
+static MicrorosUsbRx rx = {.bytes = storage_buffer};
 static volatile size_t tx_head;
 static volatile size_t tx_tail;
 volatile uint32_t g_usb_rx_overflow_count = 0;
@@ -62,10 +62,6 @@ volatile uint32_t g_usb_write_timeout_count = 0;
 volatile uint32_t g_usb_tx_overflow_count = 0;
 volatile uint32_t g_usb_tx_high_water_mark = 0;
 static bool initialized = false;
-#if MOTOR_TIMING_TRACE
-static volatile MotorTimingStamp rx_ready;
-static volatile bool rx_waiting;
-#endif
 
 static size_t ring_used(size_t head, size_t tail, size_t capacity)
 {
@@ -154,41 +150,16 @@ static int8_t CDC_Control_HS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
     return USBD_OK;
 }
 
-// Data received callback
-static int8_t CDC_Receive_HS(uint8_t* Buf, uint32_t *Len)
+static int8_t CDC_Receive_HS(uint8_t *buf, uint32_t *len)
 {
-        USBD_CDC_SetRxBuffer(&hUsbDeviceHS, &Buf[0]);
-
-        /* ISR producer, micro-ROS task consumer. Keep one byte empty so
-         * head == tail always means empty. Drop a complete USB packet when it
-         * cannot fit; a partial XRCE packet would corrupt stream framing. */
-        size_t head = it_head;
-        size_t tail = it_tail;
-        size_t used = (tail >= head) ? (tail - head)
-                                    : (USB_RX_BUFFER_SIZE - head + tail);
-        size_t free_bytes = USB_RX_BUFFER_SIZE - used - 1U;
-        if ((size_t)*Len <= free_bytes) {
-            for (uint32_t i = 0U; i < *Len; i++) {
-                storage_buffer[tail] = Buf[i];
-                tail = (tail + 1U) % USB_RX_BUFFER_SIZE;
-            }
-            MT_LOG(MT_USB_RX, 0U, *Len, used);
-#if MOTOR_TIMING_TRACE
-            if (*Len && used == 0U) {
-                rx_ready = motor_timing_stamp();
-                rx_waiting = true;
-            }
-#endif
-            __DMB();
-            it_tail = tail;
-        } else {
-            g_usb_rx_overflow_count++;
-            MT_LOG(MT_USB_DROP, 0U, *Len, used);
-        }
-
+    BaseType_t woken = pdFALSE;
+    USBD_CDC_SetRxBuffer(&hUsbDeviceHS, buf);
+    if (!microros_rx_push_from_isr(&rx, buf, *len, &woken)) {
+        g_usb_rx_overflow_count++;
+    }
     USBD_CDC_ReceivePacket(&hUsbDeviceHS);
-
-    return (USBD_OK);
+    portYIELD_FROM_ISR(woken);
+    return USBD_OK;
 }
 
 bool cubemx_transport_open(struct uxrCustomTransport * transport){
@@ -198,8 +169,9 @@ bool cubemx_transport_open(struct uxrCustomTransport * transport){
     {
         memset(storage_buffer, 0, sizeof(storage_buffer));
         memset(tx_buffer, 0, sizeof(tx_buffer));
-        it_head = 0U;
-        it_tail = 0U;
+        rx.head = rx.tail = 0U;
+        rx.ready = xSemaphoreCreateBinaryStatic(&rx.storage);
+        if (!rx.ready) return false;
         tx_head = 0U;
         tx_tail = 0U;
         tx_data_semaphore = xSemaphoreCreateBinaryStatic(
@@ -272,40 +244,22 @@ size_t cubemx_transport_write(struct uxrCustomTransport* transport, const uint8_
         return len;
 }
 
-size_t cubemx_transport_read(struct uxrCustomTransport* transport, uint8_t* buf, size_t len, int timeout, uint8_t* err){
+size_t cubemx_transport_read(struct uxrCustomTransport *transport, uint8_t *buf,
+                             size_t len, int timeout, uint8_t *err)
+{
     (void)transport;
-    if (err != NULL) {
-        *err = 0U;
-    }
+    if (err) *err = 0U;
+    return microros_rx_read(&rx, buf, len, timeout);
+}
 
-    int64_t start = uxr_millis();
-    size_t readed = 0;
+void microros_usb_discard_session_rx(void)
+{
+    microros_rx_discard(&rx);
+}
 
-    do
-    {
-        if (it_head != it_tail)
-        {
-#if MOTOR_TIMING_TRACE
-            __DMB();
-            if (rx_waiting && len) {
-                MT_END(MT_WAKE, rx_ready);
-                rx_waiting = false;
-            }
-#endif
-            while ((it_head != it_tail) && (readed < len)){
-                buf[readed] = storage_buffer[it_head];
-                it_head = (it_head + 1) % USB_RX_BUFFER_SIZE;
-                readed++;
-            }
-
-            break;
-        }
-
-       osDelay(1);
-    } while ((uxr_millis() -  start) < timeout);
-
-    if (readed) MT_LOG(MT_USB_READ, 0U, readed, timeout);
-    return readed;
+bool microros_usb_wait_rx(uint32_t budget_ms)
+{
+    return microros_rx_wait(&rx, (TickType_t)budget_ms);
 }
 
 uint32_t microros_usb_rx_overflow_count(void)

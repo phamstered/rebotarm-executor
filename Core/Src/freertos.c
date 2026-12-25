@@ -25,6 +25,8 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "microros_clock_sync.h"
+#include "microros_schedule.h"
+#include "microros_usb_transport.h"
 #include "motor_timing.h"
 #include "vofa.h"
 #include "cmsis_os2.h"
@@ -99,10 +101,6 @@ extern void * microros_allocate(size_t size, void * state);
 extern void microros_deallocate(void * pointer, void * state);
 extern void * microros_reallocate(void * pointer, size_t size, void * state);
 extern void * microros_zero_allocate(size_t number_of_elements, size_t size_of_element, void * state);
-extern uint32_t microros_usb_rx_overflow_count(void);
-extern uint32_t microros_usb_write_timeout_count(void);
-extern uint32_t microros_usb_tx_overflow_count(void);
-extern uint32_t microros_usb_tx_high_water_mark(void);
 /* USER CODE END FunctionPrototypes */
 
 /* Private application code --------------------------------------------------*/
@@ -761,11 +759,8 @@ enum {
   MICROROS_EXIT_INIT_FAILURE = 3U
 };
 
-#define MICROROS_PING_PERIOD_MS 1000U
 #define MICROROS_PING_TIMEOUT_MS 20U
 #define MICROROS_FAILURE_LIMIT 3U
-#define MICROROS_DIAGNOSTICS_PERIOD_MS 1000U
-#define MICROROS_EXECUTOR_SPIN_TIMEOUT_MS 1U
 
 typedef struct {
   uint32_t session_generation;
@@ -1109,7 +1104,8 @@ static void publish_timer_callback(rcl_timer_t *timer, int64_t last_call_time)
   if (rcl_publish(&status_publisher, &status_message, NULL) !=
       RCL_RET_OK) microros_diagnostics.publish_failure_count++;
 
-  if ((uint32_t)(HAL_GetTick() - last_control_publish_ms) >= 50U) {
+  bool other_slow_output = (uint32_t)(HAL_GetTick() - last_control_publish_ms) >= 50U;
+  if (other_slow_output) {
     publish_motor_control_status();
     last_control_publish_ms = HAL_GetTick();
   }
@@ -1120,6 +1116,7 @@ static void publish_timer_callback(rcl_timer_t *timer, int64_t last_call_time)
   if (zero_snapshot.sequence != published_zero_sequence ||
       zero_signature != published_zero_signature ||
       (uint32_t)(HAL_GetTick() - last_zero_publish_ms) >= 500U) {
+    other_slow_output = true;
     zero_status_message.data.data[0] = zero_snapshot.sequence;
     zero_status_message.data.data[1] = zero_snapshot.operation;
     zero_status_message.data.data[2] = zero_snapshot.requested_mask;
@@ -1145,8 +1142,7 @@ static void publish_timer_callback(rcl_timer_t *timer, int64_t last_call_time)
     last_zero_publish_ms = HAL_GetTick();
   }
 
-  if ((uint32_t)(HAL_GetTick() - last_diagnostics_publish_ms) >=
-      MICROROS_DIAGNOSTICS_PERIOD_MS) {
+  if (microros_diagnostics_due(HAL_GetTick() - last_diagnostics_publish_ms, other_slow_output)) {
     microros_diagnostics_message.data.data[0] = 2U;
     microros_diagnostics_message.data.data[1] =
       microros_diagnostics.session_generation;
@@ -1304,6 +1300,8 @@ void StartMicrorosTask(void *argument)
   rcl_allocator_t allocator = rcl_get_default_allocator();
   uint32_t reconnect_delay_ms = 250U;
   for (;;) {
+    /* Only discard residue before discovery, never on an in-session ping. */
+    microros_usb_discard_session_rx();
     if (rmw_uros_ping_agent(100, 3) != RMW_RET_OK) {
       osDelay(reconnect_delay_ms);
       if (reconnect_delay_ms < 2000U) reconnect_delay_ms *= 2U;
@@ -1441,7 +1439,7 @@ void StartMicrorosTask(void *argument)
           "/stm32/joint7_bench_profile/request") == RCL_RET_OK;
 #endif
       timer_ready = rclc_timer_init_default(
-        &timer, &support, RCL_MS_TO_NS(4U), publish_timer_callback) == RCL_RET_OK;
+        &timer, &support, RCL_MS_TO_NS(MICROROS_PERIOD_MS), publish_timer_callback) == RCL_RET_OK;
     }
     if (subscription_ready && subscription_v2_ready && subscription_masked_ready && motor_service_ready &&
         motor_control_publisher_ready && zero_get_subscription_ready &&
@@ -1490,7 +1488,7 @@ void StartMicrorosTask(void *argument)
       published_zero_signature = UINT32_MAX;
       last_zero_publish_ms = 0U;
       last_control_publish_ms = 0U;
-      last_diagnostics_publish_ms = 0U;
+      last_diagnostics_publish_ms = HAL_GetTick() - 3U * MICROROS_DIAGNOSTICS_PERIOD_MS / 4U;
 #if MOTOR_BENCH_JOINT7_POSVEL
       last_bench_snapshot_ms = 0U;
       last_bench_poll_ms = 0U;
@@ -1507,12 +1505,20 @@ void StartMicrorosTask(void *argument)
       microros_sync_clock();
     }
 
-    uint32_t last_ping_ms = HAL_GetTick();
+    /* Offset the first ping from initial synchronization and diagnostics. */
+    uint32_t last_ping_ms = HAL_GetTick() - MICROROS_PING_PERIOD_MS / 2U;
+    uint32_t immediate_spins = 0U;
     while (initialized) {
+      int64_t timer_ns = 0;
+      if (rcl_timer_get_time_until_next_call(&timer, &timer_ns) != RCL_RET_OK) {
+        rcl_reset_error();
+        timer_ns = RCL_MS_TO_NS(1U);
+      }
+      uint32_t budget = microros_wait_budget(timer_ns, HAL_GetTick() - last_ping_ms,
+        microros_monotonic_ms(), microros_clock.next_attempt_ms);
+      TickType_t spin_tick = xTaskGetTickCount();
       MT_START(spin_start);
-      rcl_ret_t spin_result =
-        rclc_executor_spin_some(
-          &executor, RCL_MS_TO_NS(MICROROS_EXECUTOR_SPIN_TIMEOUT_MS));
+      rcl_ret_t spin_result = rclc_executor_spin_some(&executor, RCL_MS_TO_NS(budget));
       MT_END(MT_SPIN_WORK, spin_start);
       microros_diagnostics.last_spin_return_code = (uint32_t)spin_result;
       if (spin_result == RCL_RET_OK || spin_result == RCL_RET_TIMEOUT) {
@@ -1553,8 +1559,18 @@ void StartMicrorosTask(void *argument)
             break;
           }
         }
+        /* Drain any session input that arrived during the blocking ping. */
+        continue;
       }
-      osDelay(1U);
+      /* A normal spin already blocked on RX or the nearest deadline. If
+       * middleware returns early with no work, bound empty same-tick spins.
+       * Never sleep through ready bytes. The timer may already be due. */
+      if (xTaskGetTickCount() != spin_tick) {
+        immediate_spins = 0U;
+      } else if (++immediate_spins >= MICROROS_SPIN_BURST) {
+        immediate_spins = 0U;
+        if (budget != 0U) (void)microros_usb_wait_rx(1U);
+      }
     }
 
     if (!initialized) {

@@ -11,7 +11,8 @@
 修复内容：
 
 - USB CDC 改为 16 KiB TX 队列、独立发送任务和完成中断唤醒的异步传输。
-- RX 队列扩展为 8 KiB；JointState 与 HardwareStatus 以 250 Hz 为目标发布。
+- 8 KiB RX 环在完整 USB 包可见后用静态二值信号量唤醒唯一的 XRCE 任务。零超时不会 sleep。正常发布截止为 4 ms，spin 后取消固定延迟。JointState 与 HardwareStatus 目标仍为 250 Hz。
+- Agent 重连要核查新会话无旧输入残留、无初始命令回放、异步 TX 可继续推进。分别实测空闲、连续分片、大包突发、ping 和校时重合时的 `usb_wake`、`spin_work`、`publish_work`，再对比 P0 同工况。断连和时间跳变另做故障试验，不纳入正常稳态样本。
 - executor 的正常 timeout 不再视为错误；其他 spin 错误连续 3 次才重连。
 - 活动 session 每秒 ping 一次，20 ms 单次超时，连续 3 次失败才重连。
 - 新增 `/stm32/microros_diagnostics`，暴露 session、错误及 USB 计数器。
