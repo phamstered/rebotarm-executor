@@ -28,7 +28,7 @@ static BspFdcanFrame *push_feedback(unsigned axis, uint32_t received_ms)
     assert(rx_count < HISTORY_CAPACITY);
     BspFdcanFrame *frame = &rx_queue[(rx_head + rx_count++) % HISTORY_CAPACITY];
     memset(frame, 0, sizeof(*frame));
-    frame->id = feedback_ids[axis];
+    frame->id = (0x11U + axis);
     frame->len = DAMIAO_DLC;
     frame->received_ms = received_ms;
     frame->data[0] = motor_ids[axis]; /* Actual DISABLED status. */
@@ -55,7 +55,7 @@ static void drain(unsigned count)
             assert(rx_count < HISTORY_CAPACITY);
             BspFdcanFrame *reply = &rx_queue[(rx_head + rx_count++) % HISTORY_CAPACITY];
             *reply = frame;
-            reply->id = feedback_ids[axis];
+            reply->id = (0x11U + axis);
             reply->received_ms = clock_ms;
             uint32_t value = DAMIAO_MODE_MIT;
             memcpy(reply->data + 4, &value, sizeof(value));
@@ -154,6 +154,73 @@ static void assert_all_unknown_stops(unsigned count)
         ++seen[2 * (motor - 1) + channel];
     }
     for (unsigned i = 0; i < 14; ++i) assert(seen[i] == 1);
+}
+
+static void test_feedback_dispatch(void)
+{
+    for (uint32_t id = 0; id < 2048; ++id) {
+        fixture();
+        state.feedback_valid_mask = 0;
+        unsigned expected = 0;
+        for (unsigned i = 0; i < 7; ++i) {
+            if (id == 0x11U + i) expected = 1U << i;
+        }
+        BspFdcanFrame *frame = push_feedback(0, 101);
+        frame->id = (uint16_t)id;
+        if (expected) frame->data[0] = (uint8_t)(id - 0x10U);
+        assert(consume_feedback(100) == 101);
+        assert(state.feedback_valid_mask == expected);
+        for (unsigned i = 0; i < 7; ++i) {
+            assert(state.received_feedback_ms[i] == ((expected & (1U << i)) ? 101U : 100U));
+        }
+    }
+    uint8_t data[8] = {0};
+    for (unsigned high = 0; high < 256; ++high) {
+        data[1] = (uint8_t)high;
+        for (unsigned code = 0; code < 256; ++code) {
+            data[2] = (uint8_t)code;
+            assert(damiao_is_register_reply(data) == (high < 16 && code == 0x33));
+            assert(damiao_is_register_write_ack(data) == (high < 16 && code == 0x55));
+        }
+    }
+}
+
+/* All feedback-derived enable masks vs all nonempty MIT and V2 selections.
+ * The event path can stop but must never send targets or enables. */
+static void test_feedback_selection(void)
+{
+    for (unsigned v2 = 0; v2 <= 1; ++v2) {
+        for (unsigned enabled = 0; enabled <= MV2_ALL; ++enabled) {
+            for (unsigned selected = 1; selected <= MV2_ALL; ++selected) {
+                fixture();
+                state.using_v2 = v2;
+                state.have_command = true;
+                state.snapshot.mode = MOTOR_MODE_TRACK;
+                state.mit_joint_mask = selected;
+                state.command_v2.active_joint_mask = selected;
+                for (unsigned i = 0; i < 7; ++i) {
+                    state.control.control_modes[i] = DAMIAO_MODE_MIT;
+                    BspFdcanFrame *frame = push_feedback(i, clock_ms);
+                    if (enabled & (1U << i)) frame->data[0] |= DAMIAO_STATUS_ENABLED << 4;
+                }
+                motor_bridge_service_events(clock_ms);
+                MotorControlSnapshot snapshot;
+                motor_bridge_get_control_snapshot(&snapshot);
+                assert(snapshot.enabled_joint_mask == enabled);
+                if (enabled & ~selected) {
+                    assert(snapshot.mode == MOTOR_MODE_DISABLE && accepted_count == 7);
+                    for (unsigned i = 0; i < 7; ++i) assert(is_stop(&accepted[i]));
+                } else {
+                    assert(snapshot.mode == MOTOR_MODE_TRACK && !accepted_count);
+                }
+                ++clock_ms;
+                for (unsigned i = 0; i < 7; ++i) push_feedback(i, clock_ms);
+                motor_bridge_service_events(clock_ms);
+                motor_bridge_get_control_snapshot(&snapshot);
+                assert(!snapshot.enabled_joint_mask);
+            }
+        }
+    }
 }
 
 static void test_silent_bus_stop(void)
@@ -363,7 +430,7 @@ static void test_unselected_enabled_axis_stops_with_backpressure(void)
     state.snapshot.mode = MOTOR_MODE_TRACK;
     state.command_v2.active_joint_mask = 0x40;
     state.control.lease_id = 9;
-    state.motor_enabled[0] = true; /* Unselected, unexpectedly enabled axis. */
+    state.enabled_joint_mask |= 1U << 0; /* Unselected, unexpectedly enabled axis. */
     motor_bridge_control_step(clock_ms);
     assert(state.snapshot.mode == MOTOR_MODE_DISABLE && !state.control.lease_id);
     assert(state.disable_pending && full_send_attempts == 0);
@@ -457,7 +524,7 @@ static void test_mit_enable_fifo_reservation(void)
     push_feedback(0, clock_ms + 1)->data[0] |= DAMIAO_STATUS_ENABLED << 4;
     clock_ms += 16;
     motor_bridge_control_step(clock_ms);
-    assert(accepted_count == 9 && state.motor_enabled[0]);
+    assert(accepted_count == 9 && motor_enabled(0));
     clock_ms += 4;
     motor_bridge_control_step(clock_ms);
     assert(accepted_count == 10 && accepted[9].id == 7 && accepted[9].data[7] == 0xfc);
@@ -632,7 +699,7 @@ static MotorCommandV2 seed_with_synchronized_poll_collision(void)
     BspFdcanFrame *reply = &rx_queue[rx_count++];
     memset(reply, 0, sizeof(*reply));
     reply->len = DAMIAO_DLC;
-    reply->id = feedback_ids[6];
+    reply->id = 0x17U;
     reply->received_ms = 150;
     damiao_encode_register_read_cmd(7, MV2_REG_PRECISE_POSITION, reply->data);
     float precise = 0.123456f;
@@ -768,7 +835,7 @@ static void test_deadlines_and_event_budget(void)
     state.zero_snapshot.busy = true;
     state.zero_pending_operation = MOTOR_ZERO_OPERATION_GET;
     state.zero_pending_mask = 1U;
-    state.motor_enabled[0] = true;
+    state.enabled_joint_mask |= 1U << 0;
     assert(motor_bridge_control_step(clock_ms)); /* Maintenance resets phase. */
     assert(!state.zero_snapshot.busy && !host_suspend_depth);
 }
@@ -788,7 +855,7 @@ static void test_event_drain_and_stop_priority(void)
     motor_bridge_service_events(102);
     assert(!rx_count && !accepted_count && !host_suspend_depth);
     for (unsigned i = 0; i < 7; ++i)
-        assert(state.motor_enabled[i] && state.snapshot.last_feedback_ms[i] == 101);
+        assert(motor_enabled(i) && state.snapshot.last_feedback_ms[i] == 101);
     assert(!motor_bridge_control_step(104));
     assert(accepted_count == 7 && !host_suspend_depth);
     MotorBridgeCommand stop = disable(81);
@@ -836,7 +903,7 @@ static void test_bounded_rx_and_fault(void)
     push_feedback(1, 101);
     uint16_t id;
     uint8_t data[8];
-    assert(protocol_recv(&id, data, 5U, NULL) == 0 && id == feedback_ids[1]);
+    assert(protocol_recv(&id, data, 5U, NULL) == 0 && id == 0x12U);
 }
 
 /* The same wire assertions run in both the baseline and opt-in builds. */
@@ -848,7 +915,7 @@ static MotorBridgeCommand start_track(void)
         state.control.control_modes[i] = DAMIAO_MODE_MIT;
         state.last_feedback_request_ms[i] = clock_ms;
     }
-    state.motor_enabled[0] = true;
+    state.enabled_joint_mask |= 1U << 0;
     MotorBridgeCommand cmd = {.sequence = 1, .mode = MOTOR_MODE_TRACK};
     cmd.position[0] = 0.25f;
     cmd.velocity[0] = 0.1f;
@@ -968,7 +1035,7 @@ static void test_track_resets(void)
     push_feedback(0, clock_ms);
     push_feedback(0, clock_ms)->data[0] |= DAMIAO_STATUS_ENABLED << 4;
     motor_bridge_service_events(clock_ms);
-    assert(state.motor_enabled[0] && !state.track.valid);
+    assert(motor_enabled(0) && !state.track.valid);
     next_target(&cmd, 0.5f, 0.5f);
     cmd.mode = MOTOR_MODE_HOLD;
     ++cmd.sequence;
@@ -980,12 +1047,12 @@ static void test_track_resets(void)
     next_target(&cmd, 0.0f, 0.0f);
     cmd.mode = MOTOR_MODE_TRACK;
     next_target(&cmd, 1.0f, 1.0f);
-    state.motor_enabled[0] = false;
+    state.enabled_joint_mask &= ~(1U << 0);
     state.enable_pending[0] = true;
     state.last_enable_ms[0] = clock_ms;
     motor_bridge_control_step(clock_ms);
     assert(!state.track.valid);
-    state.motor_enabled[0] = true;
+    state.enabled_joint_mask |= 1U << 0;
     next_target(&cmd, 0.25f, 0.25f);
     fail_send = true;
     motor_bridge_control_step(clock_ms);
@@ -1083,6 +1150,8 @@ int main(void)
     test_deadlines_and_event_budget();
     test_event_drain_and_stop_priority();
     test_bounded_rx_and_fault();
+    test_feedback_dispatch();
+    test_feedback_selection();
     test_silent_bus_stop();
     test_stop_phase_sweep();
     test_partial_stop_and_repeated_requests();

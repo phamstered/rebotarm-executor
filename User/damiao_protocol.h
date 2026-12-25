@@ -333,6 +333,16 @@ void damiao_decode_sensor_feedback(const uint8_t *data, const DamiaoLimits *limi
  * Register Reply Decoding
  *===========================================================================*/
 
+/* Inspect an eight-byte response once. Zero means a non-register frame.
+ * Callers still have to verify the requested motor, RID and transaction. */
+static inline uint8_t damiao_register_marker(const uint8_t *data)
+{
+    if (data[1] > 0x0FU) return 0U;
+    uint8_t marker = data[2];
+    return (marker == DAMIAO_REG_READ_MARKER || marker == DAMIAO_REG_WRITE_MARKER)
+        ? marker : 0U;
+}
+
 /**
  * @brief Check if frame is a register read reply
  *

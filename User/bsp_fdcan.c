@@ -75,21 +75,23 @@ static uint8_t fdcan_queue_pop(BspFdcanRxQueue *queue, uint16_t *id, uint8_t *bu
     }
 
     __DMB();
-    BspFdcanFrame frame = queue->frames[tail];
+    const BspFdcanFrame *frame = &queue->frames[tail];
 #if MOTOR_TIMING_TRACE
     if (queue == &fdcan1_rx_queue) {
         MT_END(MT_RX_QUEUE, queue->arrived[tail]);
-        MT_LOG(MT_CAN_POP, 0U, frame.id, frame.received_ms);
+        MT_LOG(MT_CAN_POP, 0U, frame->id, frame->received_ms);
     }
 #endif
+    /* This slot is consumer-owned until the release below. Copy once and
+     * let the compiler inline the common classic CAN eight-byte transfer. */
+    uint8_t len = frame->len;
+    *id = frame->id;
+    if (received_ms) *received_ms = frame->received_ms;
+    if (len == sizeof(frame->data)) memcpy(buf, frame->data, sizeof(frame->data));
+    else memcpy(buf, frame->data, len);
     __DMB();
     queue->tail = (uint8_t)((tail + 1U) % BSP_FDCAN_RX_QUEUE_DEPTH);
-    *id = frame.id;
-    if (received_ms) *received_ms = frame.received_ms;
-    for (uint8_t i = 0U; i < frame.len; i++) {
-        buf[i] = frame.data[i];
-    }
-    return frame.len;
+    return len;
 }
 
 /**

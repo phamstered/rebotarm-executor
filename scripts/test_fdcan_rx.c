@@ -107,6 +107,24 @@ static void deliver_empty_irq(void)
     }
 }
 
+static void test_exact_payload_copy(void)
+{
+    BspFdcanRxQueue queue = { .head = 15, .tail = 15 };
+    for (unsigned n = 1; n <= 8; ++n) {
+        BspFdcanFrame frame = { .id = 0x17, .len = n, .received_ms = UINT32_MAX - n };
+        for (unsigned i = 0; i < n; ++i) frame.data[i] = (uint8_t)(n + i);
+        assert(fdcan_queue_push_from_isr(&queue, &frame));
+        uint8_t buf[10];
+        memset(buf, 0xee, sizeof(buf));
+        uint32_t at;
+        uint16_t id;
+        assert(fdcan_queue_pop(&queue, &id, buf + 1, &at) == n);
+        assert(id == frame.id && at == frame.received_ms && queue.head == queue.tail);
+        assert(buf[0] == 0xee && buf[n + 1] == 0xee && !memcmp(buf + 1, frame.data, n));
+        assert(!fdcan_queue_pop(&queue, &id, buf, NULL));
+    }
+}
+
 static void test_stop_drain_event(void)
 {
     unsigned initial = wakes;
@@ -185,5 +203,6 @@ int main(void)
     assert(stats.fifo_peak == 8 && stats.queue_peak == 15 && stats.fifo_lost_events == 1);
     assert(stats.software_overflows == 1 && stats.invalid_frames == 5);
     test_stop_drain_event();
+    test_exact_payload_copy();
     puts("FDCAN watermark, coalescing, overflow, DLC and one-shot STOP drain tests passed");
 }

@@ -30,13 +30,13 @@ static void feedback(unsigned i, bool enabled)
 {
     BspFdcanFrame *f=&received[rx_count++]; memset(f,0,sizeof(*f));
     f->received_ms=clock_ms;
-    f->id=feedback_ids[i]; f->data[0]=(uint8_t)((enabled?0x10:0)|motor_ids[i]);
+    f->id=(0x11U + i); f->data[0]=(uint8_t)((enabled?0x10:0)|motor_ids[i]);
     f->data[1]=0x80; f->data[3]=0x80; f->data[4]=0x08;
 }
 static void reg_reply(unsigned axis, uint8_t rid, bool write, uint32_t value, uint32_t at)
 {
     BspFdcanFrame *f=&received[rx_count++];memset(f,0,sizeof(*f));
-    f->id=feedback_ids[axis];f->received_ms=at;
+    f->id=(0x11U + axis);f->received_ms=at;
     if(write) damiao_encode_register_write_cmd(motor_ids[axis],rid,value,f->data);
     else { damiao_encode_register_read_cmd(motor_ids[axis],rid,f->data);memcpy(f->data+4,&value,4); }
 }
@@ -169,7 +169,7 @@ static void test_precise_seed_failures(void)
         precise_reply(0,position,variant==5?100:102);
         BspFdcanFrame *f=&received[rx_count-1];
         if(variant==0) f->data[3]=0x51; /* Different position register. */
-        if(variant==1) { f->id=feedback_ids[1];f->data[0]=2; }
+        if(variant==1) { f->id=0x12U;f->data[0]=2; }
         if(variant==2) f->data[0]=2;
         if(variant==3) f->id=0x77;
         if(variant==4) f->data[2]=DAMIAO_REG_WRITE_MARKER;
@@ -437,7 +437,7 @@ static void test_masked_mit(void)
     for(unsigned i=0;i<tx_count;++i) if(sent[i].id!=0x7ff) assert(sent[i].id==motor_ids[0]);
     refresh_feedback_times(604);tx_count=0;
     motor_bridge_safety_step(604); motor_bridge_control_step(604);
-    assert(state.snapshot.mode==MOTOR_MODE_HOLD && state.motor_enabled[0]);
+    assert(state.snapshot.mode==MOTOR_MODE_HOLD && motor_enabled(0));
     for(unsigned i=0;i<tx_count;++i) if(sent[i].id!=0x7ff) assert(sent[i].id==motor_ids[0]);
     c=disable(3); assert(motor_bridge_accept_command(&c,605));
     assert(state.snapshot.mode==MOTOR_MODE_DISABLE);
@@ -483,7 +483,7 @@ static void test_mit_effort_limits(void)
                 MotorBridgeCommand c = {.mode = mode, .sequence = 1};
                 c.effort[i] = sign * limit;
                 assert(motor_bridge_accept_masked_command(&c, 1U << i, 100));
-                state.motor_enabled[i] = true;
+                state.enabled_joint_mask |= 1U << i;
                 const uint8_t *frame = mit_frame(i, 101);
                 unsigned raw = ((frame[6] & 15U) << 8) | frame[7];
                 float actual = damiao_uint_to_float(raw, -range, range, 12);
@@ -516,7 +516,7 @@ static void test_mit_hold_feedforward(void)
     c.kd[2] = 1.5f;
     c.effort[2] = -7.0f;
     assert(motor_bridge_accept_command(&c, 100));
-    for (unsigned i = 0; i < 7; ++i) state.motor_enabled[i] = true;
+    for (unsigned i = 0; i < 7; ++i) state.enabled_joint_mask |= 1U << i;
     state.snapshot.position[2] = 0.125f;
     uint8_t expected[8];
     damiao_encode_mit_cmd(0.125f, 0, 0, 30, 1.5f, &motor_limits[2], expected);
@@ -554,7 +554,7 @@ static void test_mit_hold_feedforward(void)
     assert(!memcmp(mit_frame(2, 309), expected, 8));
     refresh_feedback_times(809);
     motor_bridge_safety_step(809);
-    assert(state.communication_loss_latched && state.motor_enabled[2]);
+    assert(state.communication_loss_latched && motor_enabled(2));
     assert(!memcmp(mit_frame(2, 809), expected, 8));
     c.effort[2] = 1.0f;
     assert(!motor_bridge_accept_command(&c, 810));
@@ -604,12 +604,12 @@ int main(void)
     precise_reply(0,0.125f,107);motor_bridge_control_step(107);
     assert(sent[tx_count-1].data[3]==DAMIAO_REG_CTRL_MODE);
     /* Readback must match CAN ID, motor ID, RID and current transaction phase. */
-    BspFdcanFrame *f=&received[rx_count++]; memset(f,0,sizeof(*f));f->id=feedback_ids[0];f->received_ms=108;
+    BspFdcanFrame *f=&received[rx_count++]; memset(f,0,sizeof(*f));f->id=0x11U;f->received_ms=108;
     damiao_encode_register_write_cmd(2,DAMIAO_REG_CTRL_MODE,2,f->data);
     motor_bridge_control_step(108); assert(state.control.switching && !state.control.control_modes[0]);
-    f=&received[rx_count++];f->id=feedback_ids[0];f->received_ms=109;damiao_encode_register_write_cmd(1,DAMIAO_REG_CTRL_MODE,2,f->data);
+    f=&received[rx_count++];f->id=0x11U;f->received_ms=109;damiao_encode_register_write_cmd(1,DAMIAO_REG_CTRL_MODE,2,f->data);
     motor_bridge_control_step(109); motor_bridge_control_step(129);
-    f=&received[rx_count++];f->id=feedback_ids[0];f->received_ms=130;damiao_encode_register_read_cmd(1,DAMIAO_REG_CTRL_MODE,f->data);f->data[4]=2;
+    f=&received[rx_count++];f->id=0x11U;f->received_ms=130;damiao_encode_register_read_cmd(1,DAMIAO_REG_CTRL_MODE,f->data);f->data[4]=2;
     motor_bridge_control_step(130); assert(state.control.operation_state==MV2_SUCCESS);
     r.action=2;r.operation_id=2;r.expected_control_epoch=state.control.control_epoch;
     assert(motor_bridge_control_request(&r,130).accepted);
@@ -640,7 +640,7 @@ int main(void)
     bool stopped_pos=false;
     for(unsigned i=0;i<tx_count;++i) if(sent[i].id==0x101 && sent[i].data[7]==0xfd) stopped_pos=true;
     assert(stopped_pos);
-    assert(state.motor_enabled[0]);assert(!state.control.lease_id);
+    assert(motor_enabled(0));assert(!state.control.lease_id);
     assert(!motor_bridge_accept_command_v2(&c,134));
     clock_ms=135; for(unsigned i=0;i<7;++i) feedback(i,false);
     motor_bridge_control_step(135);assert(!disabled_proven(135));
