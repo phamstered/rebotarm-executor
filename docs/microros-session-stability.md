@@ -10,7 +10,7 @@
 
 修复内容：
 
-- USB CDC 改为 16 KiB TX 队列、独立发送任务和完成中断唤醒的异步传输。
+- USB CDC 使用 16 KiB TX 队列，首段立即通知，积压分片复用完成中断唤醒的独立发送任务。连续突发结束后检查末段仍能独立发完，且写超时与 TX 溢出计数不增长。[主机回放](./ros2-freertos-performance#usb-tx-replay)可检查分片顺序与通知次数。
 - 8 KiB RX 环在完整 USB 包可见后用静态二值信号量唤醒唯一的 XRCE 任务。零超时不会 sleep。正常发布截止为 4 ms，spin 后取消固定延迟。JointState 与 HardwareStatus 目标仍为 250 Hz。
 - Agent 重连要核查新会话无旧输入残留、无初始命令回放、异步 TX 可继续推进。分别实测空闲、连续分片、大包突发、ping 和校时重合时的 `usb_wake`、`spin_work`、`publish_work`，再对比 P0 同工况。断连和时间跳变另做故障试验，不纳入正常稳态样本。
 - executor 的正常 timeout 不再视为错误；其他 spin 错误连续 3 次才重连。

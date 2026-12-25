@@ -82,6 +82,25 @@ CAN RX 中断 → 带时间戳的队列 → 电机任务 ← 安全任务与看�
                                 └─ 一致的反馈快照 → ROS 发布 → Jetson read
 ```
 
+### USB TX 分片回放 {#usb-tx-replay}
+
+单个 XRCE 写端先复制分片并发布队尾，再读取当前队头。若队头已经到达原队尾，立即通知
+`usbTx`。这样也涵盖复制期间上批刚发完的情况。其余积压分片由发送任务在完成中断后
+自行续发。首段没有合并等待时间，BUSY 或超时保留原队头。队尾发布和队头复查使用 C11
+顺序一致原子操作，与发送端的完成、复查配对。
+
+从连续 DWT CSV 提取入队长度和入队后深度，回放时跳过开头不完整的突发。
+
+```bash
+cc -O2 -std=c11 -Wall -Wextra -Werror -pthread -IUSB_DEVICE/App scripts/test_usb_tx.c -o /tmp/usb-tx-test
+/tmp/usb-tx-test
+awk -F, '$4=="usb_tx_queue"{print $6,$7+0}' events.csv | /tmp/usb-tx-test --replay
+```
+
+固件 `5ae78f7` 全零 DISABLE 试验结束后的 1.644 s 尾段含 411 次状态发布。按记录的队深回放
+4,747 段、173,831 字节，峰值 574 字节，数据通知请求从 4,747 降至 411。测试用已知字节序列核对
+顺序。运行中的任务切换次数、真实 USB 时延和 STOP 响应仍须在目标板上另测。
+
 ### 1. 先改接收等待和超期调度
 
 - **P1 USB。** 构建直接使用 `USB_DEVICE/App/microros_usb_transport.c`。相对[基线传输层](https://github.com/phamstered/micro_ros_stm32cubemx_utils/blob/a010c23/extra_sources/microros_transports/usb_cdc_transport.c#L147-L280)，改成 ISR 整包入环、发布写指针后用静态信号量唤醒。零超时立即返回，正超时只等剩余预算。多包合并、过期信号和会话切换均以实际可读字节为准。保留整包丢弃计数、8 KiB RX 和 16 KiB 异步 TX。
