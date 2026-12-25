@@ -77,21 +77,19 @@ CAN RX 中断 → 带时间戳的队列 → 电机任务 ← 安全任务与看�
 
 - **P1 USB。** 构建直接使用 `USB_DEVICE/App/microros_usb_transport.c`。相对[基线传输层](https://github.com/phamstered/micro_ros_stm32cubemx_utils/blob/a010c23/extra_sources/microros_transports/usb_cdc_transport.c#L147-L280)，改成 ISR 整包入环、发布写指针后用静态信号量唤醒。零超时立即返回，正超时只等剩余预算。多包合并、过期信号和会话切换均以实际可读字节为准。保留整包丢弃计数、8 KiB RX 和 16 KiB 异步 TX。
 - **P1 XRCE。** [原始通信循环](https://github.com/phamstered/rebotarm-executor/blob/72a1814/Core/Src/freertos.c#L1488-L1531)使用 1 ms spin 加固定等待。当前按最近发布、探测和校时截止时间选择 spin 预算，空闲回退仍可被 RX 唤醒。一个任务串行访问 session。首次诊断和 ping 错相，周期诊断与零点或控制状态碰撞时最多推迟一拍。ping 与校时之后先回到 executor。20 ms ping 和 10 ms 校时是调用参数，实际阻塞时间仍可能超过 4 ms。
-- **控制任务**。[唤醒基准](https://github.com/phamstered/rebotarm-executor/blob/72a1814/Core/Src/freertos.c#L110-L129)目前在初始化前设定。初始化及零点维护完成后重新设定基准。正常运行按绝对时刻推进，超期后跳到下一个未来时刻，记录漏拍，不突发补发旧目标。STOP 和超时检查不能随旧目标一起跳过。
+- **P2 控制任务。** 初始化结束后建立 4 ms 绝对周期基准，零点维护后重定。任务迟到时只处理一次当前状态，用无符号 tick 差计算下一个未来时刻，漏拍数记入 `motor_missed_periods` 及 skip 事件。10 ms 安全任务独立检查超时，DISABLE 可提前唤醒。
 
-### 2. 让反馈立即可用，保持发送节拍
+### 2. P2 反馈与停机
 
-- [接收回调](https://github.com/phamstered/rebotarm-executor/blob/72a1814/User/bsp_fdcan.c#L240-L286)每次取一帧，硬件 FIFO 8 槽，软件环可用 15 帧。先记录硬件丢帧、软件溢出、峰值水位和队列年龄。按入口水位有界搬运并合并通知，保证剩余帧能继续处理。短帧、无关 ID 或错误帧不得阻断后续有效数据。
-- 用同一个电机任务等待 RX、STOP 或下个发送截止时间。普通 RX 唤醒只解码、更新状态和检查保护，不重跑整套发帧流程。限制每批帧数或时间，连续来帧也要让安全任务运行。与启动及维护共享队列时明确唯一消费者，避免抢走寄存器回复。
-- [当前反馈处理](https://github.com/phamstered/rebotarm-executor/blob/72a1814/User/motor_bridge.c#L1031-L1088)区分 ISR 搬运时间 `received_feedback_ms` 和处理时间 `last_feedback_ms`。现有安全任务对反馈超时使用后者。先并行统计两种年龄，再单独审核改用接收时间的影响，覆盖旧帧积压和停机证明。发布时记录每轴年龄、缺帧和轴间时差，按实测反馈分布调整 4 ms 发布相位，缺一轴也不能无限等齐。
+- [原始实现](https://github.com/phamstered/rebotarm-executor/blob/72a1814/User/bsp_fdcan.c#L240-L286)每次中断只取一帧。当前 FDCAN1 按入口水位最多搬运 8 帧，软件环可用 15 帧。中断合并通知，记录 FIFO 丢失标志、环溢出和峰值。短帧和无关 ID 不阻断后续有效回复。详见 [FDCAN 集成](./fdcan-integration)。
+- 电机任务等待 RX、STOP 或下个控制截止时间。每次最多消费 15 帧，普通事件不推进使能、寄存器轮询或目标发送。异常反馈可触发 STOP。同一毫秒超过 12 次事件唤醒时优先处理待发 STOP，然后让出一个 tick，累计 `motor_event_throttles`。维护仍由相同任务独占队列。
+- [基线反馈](https://github.com/phamstered/rebotarm-executor/blob/72a1814/User/motor_bridge.c#L1031-L1088)对普通安全超时使用处理时间。当前收到的正常反馈按 ISR 搬运时间更新 `last_feedback_ms` 和 `received_feedback_ms`，积压旧包不能刷新看门狗。启动和零点维护后的禁用轮询宽限只影响前者，原始接收时刻仍用于停机和使能核验。
 
-### 3. 最后缩短临界区
+### 3. P2 临界区与发送次序
 
-[目前一次控制步骤都在临界区](https://github.com/phamstered/rebotarm-executor/blob/72a1814/User/motor_bridge.c#L1412-L1465)，USB 和 FDCAN 中断均可能延后。先测最长关中断时间。按以下顺序拆分，每步单独做竞态回归。
+[原来整个常规控制步骤屏蔽可调用 RTOS 的中断](https://github.com/phamstered/rebotarm-executor/blob/72a1814/User/motor_bridge.c#L1412-L1465)。现以单核 FreeRTOS 的 `vTaskSuspendAll` / `xTaskResumeAll` 串行化有界解码与发送步骤，允许 USB、FDCAN 和时基中断执行。ISR 只入队并通知，不直接改控制状态。调度暂停区不能调用阻塞函数，零点维护在区外。
 
-1. 把纯计算、报文编码移到保护区外。用短临界区复制一致快照并标记代次，避免双缓冲被生产者绕回覆盖。只有电机任务写驱动状态，安全任务可独立置位保护并唤醒电机任务。
-2. 仅同一身份、掩码、模式的连续 TRACK 目标允许取最新值。HOLD 边沿、模式切换、租约、零点、恢复及服务请求保序处理，保留现有服务接纳结果和幂等性。STOP 独立锁存并作废在途旧计划，普通目标不能覆盖。
-3. 发送前在短保护区内复核代次、STOP、故障、使能、命令与反馈年龄、FIFO 余量，再提交相应批次。区分已入硬件 FIFO 和尚未提交的帧。测试 STOP 恰在编码、排队及部分发送时到达的次序，量出最后一帧旧目标和停机完成时间。
+控制任务与命令接纳、故障置位仍按任务次序互斥，避免在接纳 STOP 后提交旧的半批目标。已提交硬件的帧不能撤回。FIFO 空和证明起点的采样在短临界区内完成，停机后仍须收到全部七轴严格晚于该起点的 DISABLED 反馈。P0 的 `irq_mask` 在 P2 中只覆盖这一小段，不能据此宣称整个系统的最长关中断时间。测量时联合检查 `step`、`rx_work`、`can_rx_queue`、`stop_wait` 和线侧证据。
 
 ## 四、主机升频与可选优化
 

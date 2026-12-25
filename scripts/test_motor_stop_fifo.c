@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "../User/motor_bridge.c"
+#include "motor_schedule.h"
 
 FDCAN_HandleTypeDef hfdcan1;
 HostRng host_rng = {0, 1, 42, 0};
@@ -26,6 +27,7 @@ static BspFdcanFrame *push_feedback(unsigned axis, uint32_t received_ms)
     BspFdcanFrame *frame = &rx_queue[(rx_head + rx_count++) % HISTORY_CAPACITY];
     memset(frame, 0, sizeof(*frame));
     frame->id = feedback_ids[axis];
+    frame->len = DAMIAO_DLC;
     frame->received_ms = received_ms;
     frame->data[0] = motor_ids[axis]; /* Actual DISABLED status. */
     frame->data[1] = 0x80;
@@ -80,7 +82,7 @@ uint8_t fdcanx_send_data(FDCAN_HandleTypeDef *handle, uint16_t id,
     assert(length == DAMIAO_DLC && accepted_count < HISTORY_CAPACITY);
     if (fail_send) return 1;
     if (tx_count == TX_CAPACITY) { ++full_send_attempts; return 1; }
-    BspFdcanFrame frame = {.id = id, .received_ms = clock_ms};
+    BspFdcanFrame frame = {.id = id, .received_ms = clock_ms, .len = DAMIAO_DLC};
     memcpy(frame.data, data, DAMIAO_DLC);
     if (boot_order_check && !is_stop(&frame)) assert(stop_transmitted >= 14);
     accepted[accepted_count++] = frame;
@@ -97,7 +99,7 @@ uint8_t fdcan1_get_rx_data_at(uint16_t *id, uint8_t *data, uint32_t *received_ms
     *id = frame.id;
     memcpy(data, frame.data, DAMIAO_DLC);
     if (received_ms) *received_ms = frame.received_ms;
-    return DAMIAO_DLC;
+    return frame.len;
 }
 
 uint8_t fdcan1_get_rx_data(uint16_t *id, uint8_t *data)
@@ -520,6 +522,7 @@ static MotorCommandV2 seed_with_synchronized_poll_collision(void)
      * 52 ms synchronized poll deadline for all seven disabled motors. */
     BspFdcanFrame *reply = &rx_queue[rx_count++];
     memset(reply, 0, sizeof(*reply));
+    reply->len = DAMIAO_DLC;
     reply->id = feedback_ids[6];
     reply->received_ms = 150;
     damiao_encode_register_read_cmd(7, MV2_REG_PRECISE_POSITION, reply->data);
@@ -638,8 +641,99 @@ static void test_failed_boot_still_completes_stop_at_runtime(void)
     for (unsigned i = 0; i < accepted_count; ++i) assert(accepted[i].data[7] != 0xfc);
 }
 
+static void test_deadlines_and_event_budget(void)
+{
+    uint32_t due = UINT32_MAX - 2U;
+    assert(!motor_deadline_due(due - 1, due) && motor_deadline_due(due, due));
+    assert(!motor_advance_deadline(&due, UINT32_MAX, 4U) && due == 1U);
+    assert(!motor_deadline_due(0U, due));
+    assert(motor_advance_deadline(&due, 5U, 4U) == 1U && due == 9U);
+    assert(motor_advance_deadline(&due, 31U, 4U) == 5U && due == 33U);
+    MotorEventBudget budget = {0};
+    for (unsigned i = 0; i < MOTOR_MAX_EVENT_WAKES_PER_TICK; ++i)
+        assert(motor_event_allowed(&budget, UINT32_MAX));
+    assert(!motor_event_allowed(&budget, UINT32_MAX));
+    assert(motor_event_allowed(&budget, 0U));
+    fixture();
+    state.zero_snapshot.busy = true;
+    state.zero_pending_operation = MOTOR_ZERO_OPERATION_GET;
+    state.zero_pending_mask = 1U;
+    state.motor_enabled[0] = true;
+    assert(motor_bridge_control_step(clock_ms)); /* Maintenance resets phase. */
+    assert(!state.zero_snapshot.busy && !host_suspend_depth);
+}
+
+static void test_event_drain_and_stop_priority(void)
+{
+    fixture();
+    for (unsigned i = 0; i < 7; ++i) state.control.control_modes[i] = 1;
+    state.have_command = true;
+    state.snapshot.mode = MOTOR_MODE_TRACK;
+    state.mit_joint_mask = MV2_ALL;
+    state.command.mode = MOTOR_MODE_TRACK;
+    state.last_command_ms = 100;
+    push_feedback(6, 101)->len = 3;
+    for (unsigned i = 0; i < 7; ++i)
+        push_feedback(i, 101)->data[0] |= DAMIAO_STATUS_ENABLED << 4;
+    motor_bridge_service_events(102);
+    assert(!rx_count && !accepted_count && !host_suspend_depth);
+    for (unsigned i = 0; i < 7; ++i)
+        assert(state.motor_enabled[i] && state.snapshot.last_feedback_ms[i] == 101);
+    assert(!motor_bridge_control_step(104));
+    assert(accepted_count == 7 && !host_suspend_depth);
+    MotorBridgeCommand stop = disable(81);
+    assert(motor_bridge_accept_command(&stop, 105));
+    assert(motor_bridge_stop_pending());
+    motor_bridge_service_events(105);
+    assert(accepted_count == 8 && is_stop(&accepted[7]) && state.disable_pending);
+    drain(8);
+    motor_bridge_service_events(106);
+    assert(accepted_count == 14 && state.disable_tx_wait);
+    drain(8);
+    /* An IRQ can occur between the task wake and observing the wire empty. */
+    clock_ms = 109;
+    for (unsigned i = 0; i < 7; ++i) push_feedback(i, 108);
+    motor_bridge_service_events(107);
+    assert(!disabled_proven(109) && state.disable_ms == 109);
+    for (unsigned i = 0; i < 7; ++i) push_feedback(i, 110);
+    motor_bridge_service_events(110);
+    assert(disabled_proven(110) && accepted_count == 14);
+    for (unsigned i = 7; i < 14; ++i) assert(is_stop(&accepted[i]));
+}
+
+static void test_bounded_rx_and_fault(void)
+{
+    fixture();
+    for (unsigned i = 0; i < 21; ++i) push_feedback(i % 7U, 101);
+    motor_bridge_service_events(103);
+    assert(rx_count == 6U && !accepted_count);
+    motor_bridge_service_events(104);
+    assert(!rx_count && !accepted_count);
+    motor_bridge_safety_step(202);
+    assert(state.snapshot.fault_code == MOTOR_FAULT_FEEDBACK_TIMEOUT);
+    fixture();
+    for (unsigned i = 0; i < 7; ++i) state.control.control_modes[i] = 1;
+    state.have_command = true;
+    state.snapshot.mode = MOTOR_MODE_TRACK;
+    state.mit_joint_mask = MV2_ALL;
+    push_feedback(4, 101)->data[0] |= DAMIAO_STATUS_OVER_VOLTAGE << 4;
+    motor_bridge_service_events(101);
+    assert(state.drive_fault_latched && state.snapshot.mode == MOTOR_MODE_DISABLE);
+    assert(accepted_count == 7 && !host_suspend_depth);
+    for (unsigned i = 0; i < 7; ++i) assert(is_stop(&accepted[i]));
+    fixture();
+    push_feedback(0, 101)->len = 1;
+    push_feedback(1, 101);
+    uint16_t id;
+    uint8_t data[8];
+    assert(protocol_recv(&id, data, 5U, NULL) == 0 && id == feedback_ids[1]);
+}
+
 int main(void)
 {
+    test_deadlines_and_event_budget();
+    test_event_drain_and_stop_priority();
+    test_bounded_rx_and_fault();
     test_partial_stop_and_repeated_requests();
     test_transmit_and_feedback_proof();
     test_hard_error_keeps_stop_pending();

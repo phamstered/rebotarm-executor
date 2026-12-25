@@ -57,6 +57,11 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -ICore/Inc scripts/test_clock_sync.c -o /tmp/clock-sync-test
           /tmp/clock-sync-test
 
+      - name: FDCAN ISR and coalesced RX
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -Iscripts/host_stubs -IUser -fsanitize=address,undefined scripts/test_fdcan_rx.c -o /tmp/fdcan-rx-test
+          /tmp/fdcan-rx-test
+
       - name: Motor control V2 host tests
         run: |
           cc -std=c11 -Wall -Wextra -Werror -IUser scripts/test_motor_control_v2.c User/motor_control_v2.c -o /tmp/motor-v2-test

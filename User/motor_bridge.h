@@ -120,7 +120,11 @@ bool motor_bridge_accept_command_v2(const MotorCommandV2 *command, uint32_t now_
 void motor_bridge_init(void);
 bool motor_bridge_accept_command(const MotorBridgeCommand *command, uint32_t now_ms);
 bool motor_bridge_accept_masked_command(const MotorBridgeCommand *command, uint32_t mask, uint32_t now_ms);
-void motor_bridge_control_step(uint32_t now_ms);
+/* The control task is the only caller. A true return resets the periodic
+ * deadline after blocking zero maintenance. Events may send STOP only. */
+bool motor_bridge_control_step(uint32_t now_ms);
+void motor_bridge_service_events(uint32_t now_ms);
+bool motor_bridge_stop_pending(void);
 void motor_bridge_safety_step(uint32_t now_ms);
 void motor_bridge_get_snapshot(MotorBridgeSnapshot *snapshot);
 bool motor_bridge_request_zero_position(uint8_t operation, uint32_t joint_mask);

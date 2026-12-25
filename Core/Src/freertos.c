@@ -33,6 +33,7 @@
 #include "bsp_fdcan.h"
 #include "damiao_protocol.h"
 #include "motor_bridge.h"
+#include "motor_schedule.h"
 #if MOTOR_BENCH_JOINT7_POSVEL
 #include "motor_bench_ros.h"
 #endif
@@ -106,15 +107,56 @@ extern void * microros_zero_allocate(size_t number_of_elements, size_t size_of_e
 /* Private application code --------------------------------------------------*/
 /* USER CODE BEGIN Application */
 
+static TaskHandle_t motor_control_task;
+volatile uint32_t motor_missed_periods, motor_event_throttles;
+
+static void wake_for_stop(void)
+{
+  if (motor_control_task && motor_bridge_stop_pending()) {
+    xTaskNotifyGive(motor_control_task);
+  }
+}
+
 void StartMotorControlTask(void *argument)
 {
   (void)argument;
-  TickType_t wake = xTaskGetTickCount();
-  fdcan1_register_rx_task(xTaskGetCurrentTaskHandle());
+  _Static_assert(sizeof(TickType_t) == sizeof(uint32_t), "expected a 32-bit tick");
+  const uint32_t period = pdMS_TO_TICKS(MOTOR_BRIDGE_CONTROL_PERIOD_MS);
+  motor_control_task = xTaskGetCurrentTaskHandle();
+  fdcan1_register_rx_task(motor_control_task);
   motor_bridge_init();
+  uint32_t deadline = xTaskGetTickCount();
+  MotorEventBudget events = {0};
   for (;;) {
-    motor_bridge_control_step(HAL_GetTick());
-    vTaskDelayUntil(&wake, pdMS_TO_TICKS(MOTOR_BRIDGE_CONTROL_PERIOD_MS));
+    uint32_t now = xTaskGetTickCount();
+    if (motor_deadline_due(now, deadline)) {
+      bool maintenance = motor_bridge_control_step(HAL_GetTick());
+      uint32_t end = xTaskGetTickCount();
+      if (maintenance) {
+        deadline = end + period;
+        motor_bridge_service_events(HAL_GetTick());
+      } else {
+        uint32_t skipped = motor_advance_deadline(&deadline, end, period);
+        if (skipped) {
+          motor_missed_periods += skipped;
+          MT_LOG(MT_SKIP, 0U, skipped, motor_missed_periods);
+        }
+      }
+      continue;
+    }
+    if (ulTaskNotifyTake(pdTRUE, deadline - now)) {
+      now = xTaskGetTickCount();
+      if (motor_deadline_due(now, deadline)) continue;
+      /* Bound high-priority work even under unrelated CAN floods. STOP is
+       * always serviced before yielding a tick to lower priority tasks. */
+      if (!motor_event_allowed(&events, now)) {
+        motor_event_throttles++;
+        if (motor_bridge_stop_pending()) motor_bridge_service_events(HAL_GetTick());
+        vTaskDelay(1U);
+        if (motor_deadline_due(xTaskGetTickCount(), deadline)) continue;
+      }
+      motor_bridge_service_events(HAL_GetTick());
+    }
   }
 }
 
@@ -124,6 +166,7 @@ void StartSafetyTask(void *argument)
   TickType_t wake = xTaskGetTickCount();
   for (;;) {
     motor_bridge_safety_step(HAL_GetTick());
+    wake_for_stop();
     vTaskDelayUntil(&wake, pdMS_TO_TICKS(10U));
   }
 }
@@ -822,7 +865,9 @@ static void joint_command_callback(const void *message)
     command.kd[i] = ros_command->kd[i];
     command.effort[i] = ros_command->effort[i];
   }
-  (void)motor_bridge_accept_command(&command, HAL_GetTick());
+  if (motor_bridge_accept_command(&command, HAL_GetTick()) && command.mode == MOTOR_MODE_DISABLE) {
+    wake_for_stop();
+  }
   MT_END(MT_DISPATCH, dispatch);
 }
 
@@ -841,7 +886,8 @@ static void joint_command_masked_callback(const void *message)
     command.kd[i] = ros_command->kd[i];
     command.effort[i] = ros_command->effort[i];
   }
-  (void)motor_bridge_accept_masked_command(&command, ros_command->active_joint_mask, HAL_GetTick());
+  if (motor_bridge_accept_masked_command(&command, ros_command->active_joint_mask, HAL_GetTick()) &&
+      command.mode == MOTOR_MODE_DISABLE) wake_for_stop();
   MT_END(MT_DISPATCH, dispatch);
 }
 
@@ -881,6 +927,7 @@ static void motor_control_callback(const void *request, void *response)
   command.lease_id = input->lease_id;
   command.disable_sequence = input->disable_sequence;
   MotorControlResponse result = motor_bridge_control_request(&command, HAL_GetTick());
+  if (result.accepted) wake_for_stop();
   output->accepted = result.accepted;
   output->error_code = result.error_code;
   output->control_epoch = result.control_epoch;
@@ -1294,6 +1341,7 @@ void StartMicrorosTask(void *argument)
 
   if (!init_ros_messages()) {
     motor_bridge_force_disable(MOTOR_FAULT_NONE);
+    wake_for_stop();
     for (;;) { osDelay(1000U); }
   }
 
