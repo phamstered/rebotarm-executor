@@ -241,6 +241,14 @@ SECTIONS
     . = ALIGN(8);
   } >DTCMRAM
 
+  /* Optional CPU-only timing capture, initialized explicitly after clock setup. */
+  .motor_timing (NOLOAD) :
+  {
+    . = ALIGN(32);
+    *(.motor_timing)
+    . = ALIGN(32);
+  } >RAM_D1
+
   /* Opt-in bench trace: no DMA users. Explicitly initialized by motor_bridge
      before capture; keep the bounded buffer out of the nearly-full DTCM. */
   .motor_bench_trace (NOLOAD) :

@@ -1,4 +1,5 @@
 #include "bsp_fdcan.h"
+#include "motor_timing.h"
 #include "FreeRTOS.h"
 #include "task.h"
 
@@ -7,6 +8,9 @@ extern FDCAN_HandleTypeDef hfdcan2;
 
 typedef struct {
     BspFdcanFrame frames[BSP_FDCAN_RX_QUEUE_DEPTH];
+#if MOTOR_TIMING_TRACE
+    MotorTimingStamp arrived[BSP_FDCAN_RX_QUEUE_DEPTH];
+#endif
     volatile uint8_t head;
     volatile uint8_t tail;
     volatile uint32_t overflow_count;
@@ -43,9 +47,16 @@ static void fdcan_queue_push_from_isr(BspFdcanRxQueue *queue,
     uint8_t next = (uint8_t)((queue->head + 1U) % BSP_FDCAN_RX_QUEUE_DEPTH);
     if (next == queue->tail) {
         queue->overflow_count++;
+        MT_LOG(MT_CAN_DROP, 0U, frame->id, queue == &fdcan1_rx_queue ? 1U : 2U);
         return;
     }
 
+#if MOTOR_TIMING_TRACE
+    if (queue == &fdcan1_rx_queue) {
+        queue->arrived[queue->head] = motor_timing_stamp();
+        MT_LOG(MT_CAN_RX, 0U, frame->id, frame->len);
+    }
+#endif
     queue->frames[queue->head] = *frame;
     __DMB();
     queue->head = next;
@@ -59,6 +70,12 @@ static uint8_t fdcan_queue_pop(BspFdcanRxQueue *queue, uint16_t *id, uint8_t *bu
     }
 
     BspFdcanFrame frame = queue->frames[tail];
+#if MOTOR_TIMING_TRACE
+    if (queue == &fdcan1_rx_queue) {
+        MT_END(MT_RX_QUEUE, queue->arrived[tail]);
+        MT_LOG(MT_CAN_POP, 0U, frame.id, frame.received_ms);
+    }
+#endif
     __DMB();
     queue->tail = (uint8_t)((tail + 1U) % BSP_FDCAN_RX_QUEUE_DEPTH);
     *id = frame.id;

@@ -32,7 +32,7 @@ cmake --build build/Debug
 
 ## 无运动负载验证
 
-脚本只发送 `MODE_DISABLE` 和全零数组，不会使能电机：
+脚本只发送 `MODE_DISABLE` 和全零数组，不会使能电机。**它会请求全局停机**，只在机械臂已支撑、输出已关闭且没有其他命令源的隔离环境运行。脚本要求唯一状态源、无其他命令发布者、无租约或所有者、已禁用且无故障。两类状态中已接纳的序号必须相同。非零旧序号还要求近期关闭证明。后续序号按 uint32 递增并跳过 0。ROS 图检查不能替代现场隔离。
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -41,17 +41,18 @@ source ~/Project/leader_follower/install/setup.bash
 python3 scripts/test_microros_session_load.py --rate 100 --duration 60
 ```
 
-通过条件：状态接收持续高于 200 Hz，主机观测最大空档小于 100 ms，且测试前后
-`session_generation` 不变，spin/ping/USB RX overflow 计数不增加。同步检查 Agent：
+- 支持 1～250 Hz、10～3600 秒。实发频率偏差不超过 5%，JointState 与 HardwareStatus 分别至少 200 Hz，主机最大空档不超过 100 ms。MotorControlStatus 空档上限 250 ms，诊断空档上限 2.2 秒。按单调时钟检查尾部停更。
+- 检查全部 24 项 v2 诊断的结构，记录原始值。会话、boot、控制和校时代次必须稳定，时钟处于同步状态，发布和校时成功计数推进，spin、ping、发布、USB 与校时错误无新增。状态始终为 DISABLE，无故障和已使能轴。
+- 相邻新接纳序号的最大间隔为 100 ms 或 2.5 个发送周期中的较大者，至少一半发送序号在 HardwareStatus 中被直接观察到。快照可能跳过中间值，`unobserved` 不能直接解释为丢包。`first_status_us` 是主机发出至第一次见到相同序号的主机单调时钟时差，报告 P50、P95、P99 和最大值。
+- 末帧后冻结序号，2.2 秒内须看到最后一个序号被接纳、相同序号的 MotorControlStatus 带 `disabled_verified` 和新诊断。连续 DISABLE 会重新开始停机证明，不能用负载中的单次值判定通过。同步检查 Agent。
 
 ```bash
 journalctl -u micro-ros-agent-stm32h723.service --since "2 minutes ago" \
   | grep -E 'delete_client|create_client'
 ```
 
-完整 ros2_control 验证使用 100 Hz controller update rate；不得周期性重建 session。
-系统约定 ros2_control 与 STM32 同步复位，
-sequence 都从头开始，禁止由 host 续接固件的 `last_command_sequence`。
+完整 ros2_control 验证使用 100 Hz controller update rate，正常运行不应周期性重建 session。
+同样，[生产插件激活时](https://github.com/phamstered/rebotarm-ros2-stack/blob/d5db167/src/plugin/microros_stm32h723_bridge/src/micro_ros_system.cpp#L473-L506)会读取固件已接纳的 `last_command_sequence` 并从后续序号发送。MCU 重启仍须核对新的身份和驱动状态，旧租约不能沿用。
 
 ## 2026-08-31 实测结果
 
@@ -77,9 +78,4 @@ Debug 和 Release 均需构建。新增诊断采用接口文档定义的 24 项 
 硬件未烧录前不能宣称校时空档或现场 TF 已修复。烧录仍须先安全停机并核验
 STM32H723VGTx、ST-Link 目标和 0x08000000 地址。
 
-使用以上全零 DISABLE 100 Hz 负载，连续运行至少 30 分钟，观测同步成功计数每约
-5 秒增长、调用最大耗时不超过 20 ms、JointState 最大空档小于 100 ms，且 session/
-USB 错误计数不增加。同步样本超时须进入重试而非重建 XRCE session。隔离环境模拟
-Agent 失联、主机前后跳时和重连，确认满 15 秒过期后 stamp 清零、纠偏超过
-100 ms（或重连后尚无有效 stamp）时 generation 改变，以及随后恢复新时刻；
-控制 watchdog 仍用 `HAL_GetTick()`，不依赖可调整的 ROS epoch。
+长期验收目标为全零 DISABLE 100 Hz 连续运行至少 30 分钟。使用 `python3 scripts/test_microros_session_load.py --rate 100 --duration 1800`，先验证 60 秒再做长测。200 和 250 Hz 单独重复，分段重启不能替代连续验证。详见[七轴控制优化方案](./ros2-freertos-performance)。

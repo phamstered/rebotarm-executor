@@ -122,7 +122,7 @@ set(VOFA_Src
 
 # micro-ROS sources
 set(MICROROS_Src
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../micro_ros_stm32cubemx_utils/extra_sources/microros_transports/usb_cdc_transport.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../USB_DEVICE/App/microros_usb_transport.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../micro_ros_stm32cubemx_utils/extra_sources/microros_allocators.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../micro_ros_stm32cubemx_utils/extra_sources/microros_time.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../micro_ros_stm32cubemx_utils/extra_sources/custom_memory_manager.c
