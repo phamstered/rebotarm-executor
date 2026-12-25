@@ -18,9 +18,10 @@ if(MOTOR_BENCH_JOINT7_POSVEL)
        NOT MOTOR_BENCH_VELOCITY_MAX GREATER 0 OR MOTOR_BENCH_VELOCITY_MAX GREATER 0.1)
         message(FATAL_ERROR "Invalid bench bounds: min < max inside feedback range, 0 < speed <= 0.1 rad/s required")
     endif()
-    # This target is deliberately distinct from the production Debug/Release images.
+    # Keep bench images out of the ordinary preset directories.
     if(CMAKE_BINARY_DIR STREQUAL "${CMAKE_SOURCE_DIR}/build/Debug" OR
-       CMAKE_BINARY_DIR STREQUAL "${CMAKE_SOURCE_DIR}/build/Release")
+       CMAKE_BINARY_DIR STREQUAL "${CMAKE_SOURCE_DIR}/build/Release" OR
+       CMAKE_BINARY_DIR STREQUAL "${CMAKE_SOURCE_DIR}/build/Performance")
         message(FATAL_ERROR "Use a dedicated bench build directory (-B build/BenchJoint7Debug)")
     endif()
     if(MOTOR_BENCH_OVERSPEED_STOP)

@@ -10,10 +10,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 # 配置（使用 CMake Presets，Ninja 生成器）
-cmake --preset Debug          # 或 Release
+cmake --preset Debug          # 或 Release、Performance
 
 # 编译
-cmake --build build/Debug     # 或 build/Release
+cmake --build build/Debug     # 或 build/Release、build/Performance
 
 # 清理
 cmake --build build/Debug --target clean
@@ -29,7 +29,7 @@ cmake --build build/Debug --target clean
 
 - `CMakeLists.txt`（根）— 用户层，可在此添加自定义源文件、头文件、宏定义
 - `cmake/stm32cubemx/CMakeLists.txt` — CubeMX 生成的源文件、HAL 驱动、FreeRTOS 源文件的汇集点，编译为 `STM32_Drivers` 和 `FreeRTOS` 两个 OBJECT 库
-- `CMakePresets.json` — 构建配置，Debug/Release 两种预设
+- `CMakePresets.json` — Debug、Release、Performance 三种预设。Performance 使用 -O2 和指令缓存，电机能力配置独立。
 
 ### 代码组织
 
@@ -51,7 +51,7 @@ Middlewares/      — FreeRTOS 内核源码（CubeMX 管理）
 | 外设 | 引脚 | 功能 |
 |------|------|------|
 | FDCAN1 | PD0 (RX), PD1 (TX) | CAN 通信 |
-| FDCAN2 | PB5 (RX), PB6 (TX) | CAN 通信 |
+| FDCAN2 | PB5 (RX), PB6 (TX) | 保留给第二条机械臂。第一条机械臂的七轴只用 FDCAN1 |
 | USB OTG HS | PA9 (VBUS), PA10 (ID) | USB |
 
 ### FreeRTOS 配置要点

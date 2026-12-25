@@ -53,6 +53,11 @@ enable_language(C ASM)
 # Create an executable object type
 add_executable(${CMAKE_PROJECT_NAME})
 
+option(STM32_ICACHE "Enable Cortex-M7 instruction cache at startup" OFF)
+if(STM32_ICACHE)
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE STM32_ICACHE=1)
+endif()
+
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
 

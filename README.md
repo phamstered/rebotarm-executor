@@ -62,6 +62,10 @@ cmake --build build/Debug
 cmake --preset Release
 cmake --build build/Release
 
+# 速度构建（-O2，启用 Cortex-M7 指令缓存，保持默认电机权限）
+cmake --preset Performance
+cmake --build --preset Performance
+
 # 清理
 cmake --build build/Debug --target clean
 
@@ -87,7 +91,7 @@ npm run docs:dev
 | 文档 | 说明 |
 |---|---|
 | [架构概览](docs/architecture.md) · [Pages](https://phamstered.github.io/rebotarm-executor/architecture) | 目录分层、任务与外设边界 |
-| [ROS 2 与 FreeRTOS 七轴控制优化方案](docs/ros2-freertos-performance.md) | 性能测量、单路调度、主机升频、双 CAN 预算与回退条件（提案） |
+| [ROS 2 与 FreeRTOS 七轴控制优化方案](docs/ros2-freertos-performance.md) | FDCAN1 七轴调度、主机升频、性能测量与回退条件。FDCAN2 保留给第二条机械臂 |
 | [构建与烧录](docs/build.md) · [Pages](https://phamstered.github.io/rebotarm-executor/build) | CMake Presets、`flash.sh`、监控 |
 | [ROS 2 接口](docs/ros2-interface.md) · [Pages](https://phamstered.github.io/rebotarm-executor/ros2-interface) | **权威** topic / 消息 / 模式 / 故障码 |
 | [FDCAN 集成](docs/fdcan-integration.md) · [Pages](https://phamstered.github.io/rebotarm-executor/fdcan-integration) | Damiao / FDCAN 集成说明 |
@@ -100,7 +104,7 @@ npm run docs:dev
 
 ## CI
 
-- **STM32 Debug firmware build**（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：`push` / `pull_request` → `main`；递归 submodule、时钟映射及 V2 核心/CAN 模拟主机测试、按需生成 `libmicroros.a`、`cmake --preset Debug` 并确认 `rebotarm_executor.elf`。不覆盖烧录、实机联调、Agent 会话或 Release。
+- **STM32 Debug firmware build**（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在 main 推送及 PR 时运行。包含时钟、会话、USB、模拟 CAN、台架和能力隔离测试，按需生成 `libmicroros.a`，编译 Debug、Release 变体及普通和七轴 Performance 镜像。CI 不访问板卡或现场 Agent。
 - **Deploy docs to GitHub Pages**（[`.github/workflows/deploy-docs.yml`](.github/workflows/deploy-docs.yml)）：`main` 推送或 `workflow_dispatch` 构建 VitePress 并部署；仓库 Settings → Pages → Source 需为 **GitHub Actions**。
 
 ## 安全

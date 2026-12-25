@@ -6,7 +6,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
-BUILD_DIR="$PROJECT_DIR/build/Debug"
+PRESET=Debug
 USE_OPENOCD=false
 BUILD_ONLY=false
 BENCH=false
@@ -23,6 +23,7 @@ while (($#)); do
         --openocd) USE_OPENOCD=true ;;
         --build) : ;; # Historical alias: every invocation already rebuilds.
         --build-only) BUILD_ONLY=true ;;
+        --performance) PRESET=Performance ;;
         --bench-joint7) BENCH=true ;;
         --posvel-seven) URDF_PROFILE=true ;;
         --disable-overspeed-stop) OVERSPEED_STOP=OFF ;;
@@ -37,7 +38,8 @@ while (($#)); do
             esac
             shift ;;
         --help|-h)
-            echo "Usage: $0 [--openocd] [--serial SERIAL] [--build-only]"
+            echo "Usage: $0 [--openocd] [--serial SERIAL] [--build-only] [--performance]"
+            echo "Performance: -O2 and instruction cache, standard or --posvel-seven only"
             echo "Seven-axis: --posvel-seven --serial SERIAL (URDF bounds, 1.0 rad/s; no automatic enable)"
             echo "Bench: --bench-joint7 --position-min RAD --position-max RAD --velocity-max RAD_S"
             echo "Supervised bench only: --disable-overspeed-stop (speed logging remains; other guards remain)"
@@ -56,8 +58,12 @@ fi
 if "$URDF_PROFILE" && "$BENCH"; then
     echo "--posvel-seven conflicts with --bench-joint7" >&2; exit 2
 fi
-CONFIGURE_ARGS=(--preset Debug -DMOTOR_POSVEL_URDF_PROFILE=OFF -DMOTOR_BENCH_JOINT7_POSVEL=OFF -DMOTOR_BENCH_OVERSPEED_STOP=ON -DMOTOR_BENCH_EFFORT_STOP=ON)
+BUILD_DIR="$PROJECT_DIR/build/$PRESET"
+CONFIGURE_ARGS=(--preset "$PRESET" -DMOTOR_POSVEL_URDF_PROFILE=OFF -DMOTOR_BENCH_JOINT7_POSVEL=OFF -DMOTOR_BENCH_OVERSPEED_STOP=ON -DMOTOR_BENCH_EFFORT_STOP=ON)
 if "$BENCH"; then
+    if [[ "$PRESET" != Debug ]]; then
+        echo "--performance conflicts with --bench-joint7" >&2; exit 2
+    fi
     if [[ -z "$POSITION_MIN" || -z "$POSITION_MAX" || -z "$VELOCITY_MAX" ]]; then
         echo "Bench requires explicit --position-min, --position-max and --velocity-max" >&2; exit 2
     fi
@@ -80,7 +86,7 @@ if "$URDF_PROFILE"; then
     if ! "$BUILD_ONLY" && [[ -z "$SERIAL" ]]; then
         echo "Seven-axis flashing requires an explicitly verified --serial" >&2; exit 2
     fi
-    BUILD_DIR="$PROJECT_DIR/build/PosVelSevenDebug"
+    BUILD_DIR="$PROJECT_DIR/build/PosVelSeven$PRESET"
     CONFIGURE_ARGS+=(-B "$BUILD_DIR" -DMOTOR_POSVEL_URDF_PROFILE=ON)
 fi
 BIN_FILE="$BUILD_DIR/rebotarm_executor.bin"
@@ -103,7 +109,7 @@ if [ ! -f "$BIN_FILE" ]; then
         arm-none-eabi-objcopy -O binary "$ELF_FILE" "$BIN_FILE"
     else
         echo "错误: 找不到固件文件 $ELF_FILE"
-        echo "请先编译: cmake --build build/Debug"
+        echo "请先编译: cmake --build $BUILD_DIR"
         exit 1
     fi
 fi

@@ -70,6 +70,7 @@ class BenchBuildTest(unittest.TestCase):
                 ({'MOTOR_BENCH_VELOCITY_MAX': 'inf'}, 'nonfinite_speed', False),
                 ({'MOTOR_BENCH_POSITION_MIN': '-12.6'}, 'range', False),
                 ({}, 'build/Debug', False),
+                ({}, 'build/Performance', False),
                 ({}, 'bench', True),
             ]
             for changes, directory, expected in cases:
@@ -166,6 +167,23 @@ class BenchBuildTest(unittest.TestCase):
             self.assertIn('st-flash --reset write', log.read_text())
             self.assertEqual(run('--openocd').returncode, 0)
             self.assertEqual(run('--build', '--build-only').returncode, 0)
+            log.write_text('')
+            self.assertNotEqual(run(*bounds, '--performance', '--build-only').returncode, 0)
+            self.assertNotEqual(run('--performance', '--posvel-seven').returncode, 0)
+            self.assertEqual(log.read_text(), '')
+            self.assertEqual(run('--performance', '--build-only').returncode, 0)
+            text = log.read_text()
+            self.assertIn('--preset Performance', text)
+            self.assertIn('build/Performance', text)
+            self.assertIn('-DMOTOR_POSVEL_URDF_PROFILE=OFF', text)
+            self.assertNotIn('st-flash', text)
+            log.write_text('')
+            self.assertEqual(run('--posvel-seven', '--performance', '--serial', 'ABC123').returncode, 0)
+            text = log.read_text()
+            self.assertIn('--preset Performance', text)
+            self.assertIn('build/PosVelSevenPerformance', text)
+            self.assertIn('-DMOTOR_POSVEL_URDF_PROFILE=ON', text)
+            self.assertIn('st-flash --serial ABC123 --reset write', text)
             self.assertNotEqual(run('--position-min', '0.48').returncode, 0)
             self.assertNotEqual(run('--surprise').returncode, 0)
 
