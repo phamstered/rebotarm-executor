@@ -99,7 +99,7 @@ MIT 仅使用模式匹配、无故障且 MCU 接收时间距今不超过 100 ms 
 启动和零点维护后的禁用轮询仍有原有的刷新窗口。STOP 可提前唤醒并优先占用可用槽。
 任务初始化后建立绝对周期基准，零点操作结束后重建，超期跳到下一个未来截止时刻，不补发旧目标。
 FDCAN1 使用经典 CAN、11 位标准 ID、8-byte 数据和 1 Mbit/s 仲裁
-速率，不使用 CAN FD/BRS。
+速率，不使用 CAN FD/BRS。第一条机械臂的七轴共用 FDCAN1，FDCAN2 保留给第二条机械臂。
 
 标准 8-byte 数据帧连同帧间隔约 111 bit，考虑最坏位填充约 135 bit。因此仅命令
 方向负载约为：
@@ -623,7 +623,7 @@ cmake --preset Release && cmake --build build/Release
 ### Explicit seven-axis URDF POS_VEL deployment profile
 
 `MOTOR_POSVEL_URDF_PROFILE=ON` enables all seven capability bits (`0x7f`) in a
-separate build directory. Default Debug/Release builds remain closed (`0`).
+separate build directory. Default Debug, Release and Performance builds remain closed (`0`).
 This is explicit operator configuration, **not completed model/firmware bench
 qualification**. It is mutually exclusive with `MOTOR_BENCH_JOINT7_POSVEL` and
 does not apply the temporary ACC profile or change drive parameters at startup.
@@ -692,8 +692,9 @@ cmake --build build/PosVelSevenRelease
 python3 scripts/test_posvel_profile.py
 ```
 
-The flash helper requires an explicit probe serial and uses
-`build/PosVelSevenDebug`, never the default/bench build directories. Flashing
+The seven-axis flash helper requires an explicit probe serial and uses
+`build/PosVelSevenDebug` or, with `--performance`, `build/PosVelSevenPerformance`.
+The speed preset alone grants no POS_VEL capability. Flashing
 resets the MCU at `0x08000000`. Read back a new boot ID, mask, per-axis limits,
 MIT modes and all-axis disabled feedback before using the application.
 The application must honor capability/feedback gates; do not bypass them to
@@ -712,7 +713,7 @@ Build configuration requires explicit finite decimal `MOTOR_BENCH_POSITION_MIN`,
 `MOTOR_BENCH_POSITION_MAX` and `MOTOR_BENCH_VELOCITY_MAX`, with min < max and
 0 < speed <= 0.1 rad/s. The window must lie inside the feedback encoding range
 [-12.5, 12.5], which is **not a physical travel limit**. Use a dedicated build
-directory; configuring the bench option in production Debug/Release directories
+directory. Configuring the bench option in production Debug, Release or Performance directories
 is rejected. There are no motion defaults or automatic enables.
 
 At startup, after MIT initialization and before command admission, the bench

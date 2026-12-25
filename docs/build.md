@@ -13,6 +13,10 @@ cmake --build build/Debug
 cmake --preset Release
 cmake --build build/Release
 
+# 优先执行速度，保留调试符号
+cmake --preset Performance
+cmake --build --preset Performance
+
 # 清理 Debug 产物
 cmake --build build/Debug --target clean
 ```
@@ -21,6 +25,33 @@ cmake --build build/Debug --target clean
 
 - `gcc-arm-none-eabi.cmake` — 默认，要求 `arm-none-eabi-gcc` 在 `PATH` 中
 - `starm-clang.cmake` — ST Clang（需在 `CMakePresets.json` 中切换 `toolchainFile`）
+
+## Performance 构建
+
+| 预设 | 本工程 C/C++ 优化选项 | 启动时开启指令缓存 | 默认七轴 POS_VEL |
+|---|---|---|---|
+| Debug | `-O0 -g3` | 否 | 关闭 |
+| Release | `-Os -g0` | 否 | 关闭 |
+| Performance | `-O2 -g2 -fno-strict-aliasing -fno-fast-math` | 是 | 关闭 |
+
+`Performance` 用 GCC 和 `RelWithDebInfo`，保持有限值检查，不更改已生成的
+`libmicroros.a`。启动在 MPU 和 HAL 初始化后、外设和调度器启动前调用
+CMSIS 的 `SCB_EnableICache()`。项目所用 CMSIS 会先失效指令缓存并执行屏障。
+数据缓存、DMA、时钟、内存布局与任务优先级保持原配置。可用
+`cmake --preset Performance -B build/PerformanceNoICache -DSTM32_ICACHE=OFF`
+隔离指令缓存的影响。再次配置对照组时仍须显式传入 OFF。
+
+```bash
+# 两个独立目录，均只编译，不访问板卡
+./scripts/flash.sh --performance --build-only
+./scripts/flash.sh --performance --posvel-seven --build-only
+python3 scripts/test_performance_build.py
+```
+
+普通镜像在 `build/Performance`。显式七轴镜像在
+`build/PosVelSevenPerformance`，仍需核实七轴资格与限位。实际刷写七轴镜像还需
+`--serial`。脚本不允许把 `--performance` 与 `--bench-joint7` 混用。
+回退时去掉 `--performance`，保留现场原有的能力配置，并在重新上电或复位后复查身份与停机证明。
 
 ## 烧录
 

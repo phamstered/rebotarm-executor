@@ -4,7 +4,8 @@
 电机桥的 FDCAN1/FDCAN2 使用经典 CAN。`Core/Src/main.c` 中
 `FrameFormat = FDCAN_FRAME_CLASSIC`；`User/bsp_fdcan.c` 发送时
 `FDFormat = FDCAN_CLASSIC_CAN`、`BitRateSwitch = FDCAN_BRS_OFF`。仲裁速率
-1 Mbit/s。两路均已初始化并启动，电机桥仅通过 FDCAN1 控制七轴，周期为 4 ms。
+1 Mbit/s。两路均已初始化并启动。第一条机械臂仅通过 FDCAN1 控制七轴，周期为 4 ms。
+FDCAN2 保留给第二条机械臂，当前电机桥不向该口转发第一条臂的目标、轮询或停机帧。
 现行控制与停机行为见 [ROS 2 接口](./ros2-interface)，[单路调度与测量](./ros2-freertos-performance)保留相同接线。
 下文从「概述」起保留早期 FD + BRS 迁移笔记，其中的 5 Mbit/s 数据段、
 `StartCanDemoTask` 和 FDCAN2 未初始化的说明均不适用于当前构建。

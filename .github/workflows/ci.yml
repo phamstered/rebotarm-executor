@@ -142,6 +142,12 @@ jobs:
       - name: Build (Debug)
         run: cmake --build build/Debug
 
+      - name: Verify speed builds and seven-axis isolation
+        run: |
+          ./scripts/flash.sh --performance --build-only
+          ./scripts/flash.sh --performance --posvel-seven --build-only
+          python3 scripts/test_performance_build.py
+
       - name: Build opt-in DWT trace
         run: |
           cmake --preset Release -B build/TraceRelease -DMOTOR_TIMING_TRACE=ON

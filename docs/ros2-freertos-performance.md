@@ -1,6 +1,15 @@
 # ROS 2 与 FreeRTOS 七轴控制优化方案
 
-**第一阶段用现有硬件，保持主机 100 Hz、电机 250 Hz、ROS 反馈 250 Hz。** 先缩短命令在 USB 和控制任务中的等待，再让主机读到更新的反馈。第二阶段独立验证主机 200 Hz、250 Hz。本轮 P0 到 P4 均使用现有 FDCAN1，不改变物理接线。
+**第一条机械臂的全部七轴只用 FDCAN1，FDCAN2 保留给第二条机械臂。** 保持主机默认 100 Hz、电机 250 Hz、ROS 反馈 250 Hz。先缩短命令在 USB 和控制任务中的等待，再让主机读到更新的反馈。主机 200 Hz、250 Hz 单独验证，不改变物理接线。
+
+### 区分固件构建和传输改动
+
+使用[速度构建](./build#performance-构建)时，对照组和候选组使用同一静态库、反馈格式、驱动资格和 DWT 开关。
+先在相同优化级别比较 `STM32_ICACHE=OFF/ON`，再固定构建比较传输改动。
+测试臂保持支撑和禁用，先确认唯一反馈源、无其他命令源、无租约且关停已核验。
+短测每档最多 180 秒，保存失败记录及冻结末序号。单次短测不能替代长期验收或运动测量。
+板端单独比较 `usb_wake`、`publish_work`、`can_rx_queue` 和 `period`。
+不同编译选项的固件尺寸变化不能作为延迟改善的证据。
 
 下文区分原始基线、已实现的 P0 至 P4、离线验证和待实测的硬件目标。核查基线为[固件 72a1814](https://github.com/phamstered/rebotarm-executor/tree/72a1814)、[USB 子模块 a010c23](https://github.com/phamstered/micro_ros_stm32cubemx_utils/tree/a010c23) 和 [ROS 2 d5db167](https://github.com/phamstered/rebotarm-ros2-stack/tree/d5db167)。相较上次分析的 ROS 2 版本，新增了[复位后旧控制器释放前的核验](https://github.com/phamstered/rebotarm-ros2-stack/compare/a923e1e...d5db167)，稳态控制路径未变。现行行为见 [ROS 2 接口](./ros2-interface)。
 

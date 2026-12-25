@@ -23,6 +23,16 @@
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Release"
             }
+        },
+        {
+            "name": "Performance",
+            "inherits": "default",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g2 -fno-strict-aliasing -fno-fast-math",
+                "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g2 -fno-strict-aliasing -fno-fast-math",
+                "STM32_ICACHE": "ON"
+            }
         }
     ],
     "buildPresets": [
@@ -33,6 +43,10 @@
         {
             "name": "Release",
             "configurePreset": "Release"
+        },
+        {
+            "name": "Performance",
+            "configurePreset": "Performance"
         }
     ]
 }

@@ -30,6 +30,7 @@ with tempfile.TemporaryDirectory() as d:
     for name,args,ok in [('default',[],True),('explicit',['-DMOTOR_POSVEL_URDF_PROFILE=ON'],True),
                          ('Debug',['-DMOTOR_POSVEL_URDF_PROFILE=ON'],False),
                          ('Release',['-DMOTOR_POSVEL_URDF_PROFILE=ON'],False),
+                         ('Performance',['-DMOTOR_POSVEL_URDF_PROFILE=ON'],False),
                          ('conflict',['-DMOTOR_POSVEL_URDF_PROFILE=ON','-DMOTOR_BENCH_JOINT7_POSVEL=ON'],False)]:
         run(['cmake','-S',str(source),'-B',str(d/name),*args],ok)
     for args in (['--posvel-seven'],['--posvel-seven','--bench-joint7','--build-only'],

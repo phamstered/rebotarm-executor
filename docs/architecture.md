@@ -54,7 +54,7 @@ CubeMX 生成文件中的手工修改必须落在 `/* USER CODE BEGIN ... */` �
 | 外设 | 引脚 | 功能 |
 |------|------|------|
 | FDCAN1 | PD0 (RX), PD1 (TX) | 当前电机桥收发 |
-| FDCAN2 | PB5 (RX), PB6 (TX) | 已初始化并启动，电机桥尚未路由到该口 |
+| FDCAN2 | PB5 (RX), PB6 (TX) | 已初始化并启动，保留给第二条机械臂。第一条机械臂的七轴只用 FDCAN1 |
 | USB OTG HS | PA11 (DM), PA12 (DP) | 内置 PHY，Full Speed，USB CDC / micro-ROS 传输 |
 
 FDCAN 与 USB 细节见 [FDCAN 集成](./fdcan-integration)、[Vofa+ USB CDC](./vofa-usb-cdc-integration)。控制侧实际使用的总线模式与周期以 [ROS 2 接口](./ros2-interface) 为准（例如 7 电机统一 250 Hz、经典 CAN 1 Mbit/s）。

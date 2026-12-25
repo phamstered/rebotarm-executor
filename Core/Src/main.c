@@ -117,7 +117,11 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
-
+#if defined(STM32_ICACHE) && STM32_ICACHE
+  /* CMSIS invalidates the instruction cache and issues DSB/ISB. Leave
+   * data-cache policy unchanged for USB buffers and DWT readback. */
+  SCB_EnableICache();
+#endif
   /* USER CODE END Init */
 
   /* Configure the system clock */
