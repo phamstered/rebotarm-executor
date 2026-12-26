@@ -213,10 +213,8 @@ uint32 active_joint_mask
 uint16 fault_code
 ```
 
-当前 `active_joint_mask=0x7F`。故障码为 **uint16 枚举（十进制序号）**，不是位标志；**数值以下表为准，不得静默改号**。符号名与
-`User/motor_bridge.h` 中 `MotorBridgeFault` 一致；与
-[rebotarm-ros2-stack 重力辨识草案](https://phamstered.github.io/rebotarm-ros2-stack/gravity-identification)
-§4.4 名称的别名映射见下文「重力辨识会话」。
+当前 `active_joint_mask=0x7F`。故障码为 **uint16 十进制枚举**，不可按位解析。
+符号名与 `User/motor_bridge.h` 中的 `MotorBridgeFault` 一致。历史辨识文档中的别名见下文「重力辨识会话」。
 
 | 值 | 符号名 | 含义 |
 |---:|---|---|
@@ -236,35 +234,43 @@ uint16 fault_code
 
 ## 重力辨识会话
 
-上位编排（`rebotarm-ros2-stack` 的 `/StartGravityID`）在固件侧 **不** 增加 GravityID 模式位或专用消息。
-辨识会话 = 一串合法的 **HOLD / TRACK** `JointCommand` + 照常发布的 `JointState` /
-`HardwareStatus` 测量。算法、姿态规划与 YAML 写入均在 ROS，不在 MCU。
+[配套控制栈](https://phamstered.github.io/rebotarm-ros2-stack/gravity-identification)的
+`/StartGravityID` 使用普通七轴 MIT `JointCommand`。固件没有辨识模式或专用消息。
+自动重力拟合与可选的 YAML 写入由 ROS 节点完成。[桌面辨识页](https://phamstered.github.io/rebotarm-debug-desk/gravity-identification)也能只读采样和离线复算。
 
-设计源（草案）：仓库路径 `docs/gravity-identification.md`
-（[PR #12 头分支](https://github.com/phamstered/rebotarm-ros2-stack/blob/docs/gravity-identification-design/docs/gravity-identification.md)；
-合并后见 `main`）；站点页
-[gravity-identification](https://phamstered.github.io/rebotarm-ros2-stack/gravity-identification)
-（合并并部署后可用）。固件契约以本文 + 当前实现为准；草案 §2.5 / §4 提供会话语义与命名。
+### 自动重力命令流
 
-### 会话命令流（§2.5）
+开始前须确认全臂运动范围、支撑和急停。配套节点要求指令通道独占，七轴均为已核验的 MIT，
+无 V2 所有者或租约。使用 `state_only:=true` 避免其他控制器持续发布指令。
+固件禁止普通 MIT 直接接管尚未证实关闭的掩码 MIT 或 V2 命令流。自动重力任务需要
+`HardwareStatus` 和 `MotorControlStatus` 同为 DISABLE，最后接纳序号一致且非零，
+`disabled_verified=true` 且 `enabled_joint_mask=0`。单独的 HOLD 不能证明命令通道已释放。
 
-| 阶段 | 固件期望 | 说明 |
+| 阶段 | 主机行为 | 固件接口 |
 |---|---|---|
-| 静置 / 采样 | `mode = HOLD (0)` | 首次进入 HOLD 时锁存实测位置；发送零目标速度，沿用有效命令的 kp/kd 和前馈（见上文 HOLD 行为） |
-| 换姿激励 | 短暂 `mode = TRACK (1)` | 到位后 host 立即回到 HOLD |
-| 测量 | 无额外 API | 持续读 `/stm32/joint_states` 与 `/stm32/status` |
-| Abort / cancel | host 下发 HOLD | **不**自动 DISABLE；DISABLE 仅走现有 `mode=3` / `safe_stop` / 反馈超时等路径 |
+| 准备 | 核验新鲜、静稳的反馈和上述关闭证明，接续已接纳序号 | 新序号 `HOLD (0)`，等待使能和保持回读 |
+| 换姿 | 六轴可同时运动，拟合关节选择不缩小运动范围 | `TRACK (1)`，按帧给位置、速度、增益和前馈 |
+| 静稳与采样 | 保持目标，给零目标速度与模型重力前馈，测量实速和实际力矩 | 仍用 `TRACK (1)`，按上文逐轴检查 `effort` |
+| 完成或中止 | 在仍有控制权时请求零前馈 HOLD，等待停稳证明 | HOLD 仍有输出，显式 `DISABLE (3)` 走原有全局停机路径 |
 
-Host 必须在会话内按桥接频率 **持续发送** `JointCommand`（与正常 HOLD/TRACK 相同），不得停发。
-固件 **不**接受 Goal 里的 `command_timeout_ms` 运行时改写；超时为编译期常量（见下）。
+配套节点启用 `lock_gripper` 时，以开始时的夹爪原始电机位置为目标。关闭该选项时，第七轴控制字段全零，
+七轴命令仍可能使能夹爪。旧节点可能将夹爪目标设为 0 rad，使用前核对节点版本和夹爪空间。
 
-> 主动 HOLD 由 host 逐帧提供重力前馈。辨识时同步记录已下发的前馈和
-> `JointState.effort` 实测力矩。无前馈的实验显式发送零，避免沿用上一阶段的力矩。
+### 摩擦力辨识与运行时补偿
 
-### 命令超时与命令丢失路径（§4.3）
+自动摩擦往返使用受管 MIT 轨迹会话。Jetson 向已激活的手臂 JointTrajectoryController 提交
+单轴往返路径，其他臂关节的目标保持在采样起点。控制栈继续生成 MIT 指令。该流程与独占直发的
+自动重力任务互斥。桌面用正反向实测速度和力矩拟合库仑、黏性摩擦，手动只读采样与文件复算均不发送运动。
 
-与上文 JointCommand 安全策略一致；辨识会话 **依赖同一路径**，建议 host 侧把会话
-`command_timeout_ms` 期望对齐到约 **100 ms**（与 TRACK→HOLD 及桥 `state_timeout_ms: 100` 同量级）。
+配套 `gravity_compensation_controller` 可按轴启用摩擦补偿，默认关闭。
+启用后，控制器根据实测速度计算摩擦项，与重力项合并限幅后发送同一个 `effort[i]`。
+固件只看合计值，前馈上限、模式、时效和故障检查不变。POS_VEL 没有 MIT 前馈通道。
+拟合报告、参数更新和热加载均由主机处理，不能靠固件回读证明某一组参数已生效。
+
+### 命令超时与命令丢失路径
+
+主机须在会话内持续发送合法命令。自动重力 Goal 的 `command_timeout_ms` 不能修改以下编译期常量。
+即使主机已经收到 Action 结果，只要仍处于非 DISABLE 状态，停发命令也会触发看门狗。
 
 | 常量（固件） | 值 | 行为 |
 |---|---:|---|
@@ -274,13 +280,13 @@ Host 必须在会话内按桥接频率 **持续发送** `JointCommand`（与正�
 命令丢失后的固件行为摘要：
 
 1. 锁存 `MOTOR_FAULT_COMMAND_LOSS_LATCHED`（11）
-2. 关节进入 **HOLD**（保持最后锁存/安全位置；HOLD 下 effort=0）——**不是**会话 abort 时的首选 DISABLE
+2. 若仍有使能轴则进入 **HOLD**，前馈归零，负载下仍可能下垂
 3. `HardwareStatus.mode` 反映 HOLD（或未使能时的 DISABLE）
-4. Host 读到 fault 11 → action ABORTING → 固件已锁存 HOLD；若链路仍通可发 DISABLE，新 HOLD 仍会被拒绝
+4. 主机读到故障 11 后停止激励。若链路仍通，可发新序号 DISABLE，新的 HOLD 仍会被拒绝
 
 反馈超时（fault 6）等路径仍可强制 DISABLE；那是硬件保护，与「辨识 abort → HOLD」的 host 契约分开。
 
-### 故障码别名（草案 §4.4 ↔ 现网表）
+### 故障码别名（历史草案与现网对照）
 
 草案曾建议十六进制位标志（如 `0x0001 = FAULT_CMD_LOSS`）。**现网固件使用上表十进制枚举，本文不改号。**
 ROS Feedback/Result 应 **原样透传** `HardwareStatus.fault_code`。名称对齐如下：
@@ -301,17 +307,18 @@ ROS 自检故障可用高位（例如 `0x8000 | local_code`）并在 `message` �
 
 现网另有、草案未单列的码（1、2、5、6、8、9、10、12）语义不变；会话中出现时同样应停止激励并按上表/安全策略处理。
 
-### 采样用反馈字段（§4.5）
+### 采样用反馈字段
 
 | 来源 | 字段 | 用途 |
 |---|---|---|
-| `sensor_msgs/JointState` | `position[i]` | 姿态 / HOLD 参考 |
+| `sensor_msgs/JointState` | `position[i]` | 姿态及重力模型输入 |
 | `sensor_msgs/JointState` | `velocity[i]` | settle / capture 门槛 |
 | `sensor_msgs/JointState` | `effort[i]` | 测得力矩 τ_meas |
 | `HardwareStatus` | `mode` | 确认 HOLD/TRACK |
 | `HardwareStatus` | `last_command_sequence` | 链路健康 |
-| `HardwareStatus` | `active_joint_mask` | 与 Goal.joint_mask 交叉检查 |
+| `HardwareStatus` | `active_joint_mask` | 硬件轴集合 0x7F，独立于 Goal 的六位拟合掩码 |
 | `HardwareStatus` | `fault_code` | 见上表 |
+| `MotorControlStatus` | `boot_id`、`control_epoch`、驱动模式、使能、所有者、租约和序号 | 核实驱动身份、命令归属及状态回读 |
 
 不要求新增辨识专用 msg；字段稳定性要求见下文「修改与兼容性要求」。
 
