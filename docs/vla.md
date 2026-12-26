@@ -25,7 +25,7 @@ STM32H723 固件 → FDCAN 1 Mbit/s → 达妙电机（250 Hz MIT）
 ```
 
 - VLA 只给 **关节角 q**（j1–j6），不含末端位姿/IK，也不控制夹爪（第 7 路保持上层原有逻辑）。
-- 重力补偿以 `effort` 前馈叠加在同一帧 `JointCommand` 里，固件只做透传与限幅检查。
+- 配套控制器把重力和可选的摩擦补偿合并到同一帧 `JointCommand` 的 `effort` 中。摩擦项默认关闭，[辨识和参数更新](./ros2-interface#摩擦力辨识与运行时补偿)由主机处理。
 - **不要**让 VLA 节点直接发布 `/stm32/joint_commands`：那会绕过 ros2_control、重力补偿和控制器互斥。直写仅用于调试旁路。
 
 ## 固件看到的指令
@@ -38,7 +38,7 @@ STM32H723 固件 → FDCAN 1 Mbit/s → 达妙电机（250 Hz MIT）
 | `position[i]` | 控制器限速后的 VLA 目标角 | 直接作为 \( q_{ref} \) |
 | `velocity[i]` | 通常 0 或合成的前馈速度 | 直接作为 \( \dot q_{ref} \) |
 | `kp[i]` / `kd[i]` | 硬件接口参数 | 应用层只要求有限且 ≥ 0；协议编码时钳位到 kp 0–500、kd 0–5 |
-| `effort[i]` | 重力补偿力矩（未开启时为 0） | joint1–3 上限 ±24.3 N·m，其他轴 ±6.3 N·m，超出拒绝整帧（fault 3） |
+| `effort[i]` | 合计前馈力矩（含已启用的摩擦项） | joint1–3 上限 ±24.3 N·m，其他轴 ±6.3 N·m，超出拒绝整帧（fault 3） |
 | `sequence` | 单调递增 | 不比上一帧新则拒绝（fault 4） |
 
 > 应用层已移除 kp/kd 上限（commit `8e96ef5`），实际增益由上层参数决定，调高 kp 前务必先在低增益下验证。
@@ -51,7 +51,7 @@ VLA 推理慢或断流时，有**两层**保护，互不替代：
 |------|------|------|
 | `vla_position_controller` | 超过 `command_timeout_sec`（默认 0.2 s）没有新 chunk，或 chunk 含 NaN | 保持最后一次实际下发的位置（限速后的值，不是最后的目标）；ros2_control 仍持续下发 TRACK 帧 |
 | 固件 `COMMAND_TIMEOUT_MS` | 合法命令年龄超过 100 ms | MIT 前馈清零。仅 TRACK 自动切保护 HOLD，锁存当前位置、目标速度归零。RETURN 保留原位置和速度路径 |
-| 固件 `COMMAND_LOSS_LATCH_MS` | 非 DISABLE 状态（含 TRACK / HOLD / RETURN）下 500 ms 没有合法命令 | 锁存 `fault_code = 11`（CMD_LOSS），已使能则 HOLD，否则 DISABLE；**之后拒绝所有新命令，需安全回零并重启固件** |
+| 固件 `COMMAND_LOSS_LATCH_MS` | 非 DISABLE 状态（含 TRACK / HOLD / RETURN）下 500 ms 没有合法命令 | 锁存 `fault_code = 11`（CMD_LOSS），已使能则 HOLD，否则 DISABLE；之后拒绝新运动命令，仍接受新序号 DISABLE。安全回零并重启固件后方可恢复 |
 
 要点：
 
@@ -71,7 +71,7 @@ VLA 推理慢或断流时，有**两层**保护，互不替代：
 4. **反馈**：同一帧里 6 个臂关节位置与实物一致。
 5. **控制器互斥**：`ros2 control list_controllers` 中 teleop / trajectory 为 inactive，再激活 `vla_position_controller`（见栈文档 `switch_controllers` 示例）。
 6. **Mock 先行**：先用 `ros2 run microros_stm32h723_bridge mock_vla_chunk_publisher.py`（默认 ±0.15 rad 正弦）验证，再接真实策略。注意正弦以 **0 rad 绝对角**为中心，激活前先把臂放到零位附近，否则会以最高 1 rad/s 被拉向零位；只想测 HOLD 时激活控制器但不发 chunk。
-7. **观察**：运行中监看 `/stm32/status` 的 `last_command_sequence` 持续递增、`fault_code` 保持 0；`/stm32/joint_states` 的 `effort` 为实测力矩，可用来对比重力补偿效果。
+7. **观察**：运行中监看 `/stm32/status` 的 `last_command_sequence` 持续递增、`fault_code` 保持 0；`/stm32/joint_states` 的 `effort` 为实测力矩，可用来对比补偿效果。
 
 ## 常见故障对照
 
