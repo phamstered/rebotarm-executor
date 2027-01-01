@@ -18,7 +18,7 @@ class PrepareTest(unittest.TestCase):
                 source = root / 'interfaces/microros_stm32h723_bridge'
                 source.mkdir(parents=True)
                 (source / 'test.msg').write_text('uint32 sample\n')
-                args = ['-DRMW_UXRCE_MAX_SERVICES=1']
+                args = ['-DOTHER=1', f'-DRMW_UXRCE_MAX_SERVICES={4 if original == 16 else 1}']
                 if original is not None:
                     args.extend([f'-DRMW_UXRCE_MAX_PUBLISHERS={original}', f'-DRMW_UXRCE_MAX_SUBSCRIPTIONS={original}'])
                 meta = {'names': {'rmw_microxrcedds': {'cmake-args': args}}, 'local': True}
@@ -31,8 +31,9 @@ class PrepareTest(unittest.TestCase):
                 result = json.loads(first)
                 self.assertTrue(result['local'])
                 self.assertEqual(result['names']['rmw_microxrcedds']['cmake-args'], [
-                    '-DRMW_UXRCE_MAX_SERVICES=1', f'-DRMW_UXRCE_MAX_PUBLISHERS={expected}',
-                    f'-DRMW_UXRCE_MAX_SUBSCRIPTIONS={max(6, original or 0)}'])
+                    '-DOTHER=1', f'-DRMW_UXRCE_MAX_PUBLISHERS={expected}',
+                    f'-DRMW_UXRCE_MAX_SUBSCRIPTIONS={max(6, original or 0)}',
+                    f'-DRMW_UXRCE_MAX_SERVICES={4 if original == 16 else 2}'])
                 self.assertEqual((generation / 'extra_packages/microros_stm32h723_bridge/test.msg').read_text(),
                                  'uint32 sample\n')
 

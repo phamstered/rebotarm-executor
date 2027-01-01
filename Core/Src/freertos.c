@@ -64,6 +64,9 @@
 #include <microros_stm32h723_bridge/msg/joint_command_v2.h>
 #include <microros_stm32h723_bridge/msg/motor_control_status.h>
 #include <microros_stm32h723_bridge/srv/motor_control.h>
+#if !MOTOR_BENCH_JOINT7_POSVEL
+#include <microros_stm32h723_bridge/srv/read_motor_parameters.h>
+#endif
 #include <rosidl_runtime_c/string_functions.h>
 #include <rosidl_runtime_c/primitives_sequence_functions.h>
 
@@ -754,6 +757,15 @@ static microros_stm32h723_bridge__msg__MotorControlStatus motor_control_message;
 static microros_stm32h723_bridge__msg__JointCommandV2 command_v2_message;
 static microros_stm32h723_bridge__srv__MotorControl_Request motor_control_request;
 static microros_stm32h723_bridge__srv__MotorControl_Response motor_control_response;
+#if !MOTOR_BENCH_JOINT7_POSVEL
+_Static_assert(RMW_UXRCE_MAX_SERVICES >= 2, "regenerate micro-ROS with two services");
+static microros_stm32h723_bridge__srv__ReadMotorParameters_Request parameter_request;
+static microros_stm32h723_bridge__srv__ReadMotorParameters_Response parameter_response;
+_Static_assert(sizeof(parameter_response.register_ids) == MOTOR_PARAMETER_COUNT &&
+               sizeof(parameter_response.results) == MOTOR_PARAMETER_COUNT &&
+               sizeof(parameter_response.raw_values) == MOTOR_PARAMETER_COUNT * sizeof(uint32_t),
+               "ReadMotorParameters payload mismatch");
+#endif
 static uint32_t last_control_publish_ms;
 static rcl_publisher_t zero_state_publisher;
 static rcl_publisher_t zero_status_publisher;
@@ -921,6 +933,27 @@ static void joint_command_v2_callback(const void *message)
   (void)motor_bridge_accept_command_v2(&command, HAL_GetTick());
   MT_END(MT_DISPATCH, dispatch);
 }
+
+#if !MOTOR_BENCH_JOINT7_POSVEL
+static void parameter_callback(const void *request, void *response)
+{
+  const microros_stm32h723_bridge__srv__ReadMotorParameters_Request *input = request;
+  microros_stm32h723_bridge__srv__ReadMotorParameters_Response *output = response;
+  MotorParameterQuery query = {input->snapshot_id, input->boot_id, input->control_epoch,
+                               input->command_sequence, input->page};
+  MotorParameterPage page;
+  output->state = motor_bridge_read_parameters(&query, &page, HAL_GetTick());
+  output->snapshot_id = query.snapshot_id;
+  output->boot_id = query.boot_id;
+  output->control_epoch = query.control_epoch;
+  output->command_sequence = query.command_sequence;
+  output->page = query.page;
+  output->duration_ms = page.duration_ms;
+  memcpy(output->register_ids, page.register_ids, sizeof(page.register_ids));
+  memcpy(output->results, page.results, sizeof(page.results));
+  memcpy(output->raw_values, page.raw_values, sizeof(page.raw_values));
+}
+#endif
 
 static void motor_control_callback(const void *request, void *response)
 {
@@ -1330,6 +1363,10 @@ static bool init_ros_messages(void)
       !microros_stm32h723_bridge__msg__MotorControlStatus__init(&motor_control_message) ||
       !microros_stm32h723_bridge__srv__MotorControl_Request__init(&motor_control_request) ||
       !microros_stm32h723_bridge__srv__MotorControl_Response__init(&motor_control_response) ||
+#if !MOTOR_BENCH_JOINT7_POSVEL
+      !microros_stm32h723_bridge__srv__ReadMotorParameters_Request__init(&parameter_request) ||
+      !microros_stm32h723_bridge__srv__ReadMotorParameters_Response__init(&parameter_response) ||
+#endif
       !std_msgs__msg__UInt32__init(&zero_get_message) ||
       !std_msgs__msg__UInt32__init(&zero_set_message) ||
       !std_msgs__msg__UInt32MultiArray__init(&zero_status_message) ||
@@ -1408,6 +1445,10 @@ void StartMicrorosTask(void *argument)
     rcl_subscription_t subscription_masked = rcl_get_zero_initialized_subscription();
     rcl_subscription_t subscription_v2 = rcl_get_zero_initialized_subscription();
     rcl_service_t motor_service = rcl_get_zero_initialized_service();
+#if !MOTOR_BENCH_JOINT7_POSVEL
+    rcl_service_t parameter_service = rcl_get_zero_initialized_service();
+    bool parameter_service_ready = false;
+#endif
     rcl_timer_t timer = rcl_get_zero_initialized_timer();
     rclc_executor_t executor = rclc_executor_get_zero_initialized_executor();
     joint_state_publisher = rcl_get_zero_initialized_publisher();
@@ -1470,6 +1511,12 @@ void StartMicrorosTask(void *argument)
           &motor_service, &node,
           ROSIDL_GET_SRV_TYPE_SUPPORT(microros_stm32h723_bridge, srv, MotorControl),
           "/stm32/motor_control") == RCL_RET_OK;
+#if !MOTOR_BENCH_JOINT7_POSVEL
+      parameter_service_ready = rclc_service_init_default(
+          &parameter_service, &node,
+          ROSIDL_GET_SRV_TYPE_SUPPORT(microros_stm32h723_bridge, srv, ReadMotorParameters),
+          "/stm32/read_motor_parameters") == RCL_RET_OK;
+#endif
       motor_control_publisher_ready = rclc_publisher_init_best_effort(
           &motor_control_publisher, &node,
           ROSIDL_GET_MSG_TYPE_SUPPORT(microros_stm32h723_bridge, msg, MotorControlStatus),
@@ -1545,16 +1592,12 @@ void StartMicrorosTask(void *argument)
         bench_snapshot_publisher_ready && bench_trace_publisher_ready &&
         bench_calibration_publisher_ready && bench_startup_publisher_ready &&
         bench_profile_publisher_ready && bench_profile_subscription_ready &&
+#else
+        parameter_service_ready &&
 #endif
         timer_ready) {
       executor_ready = rclc_executor_init(
-        &executor, &support.context,
-#if MOTOR_BENCH_JOINT7_POSVEL
-        8U,
-#else
-        7U,
-#endif
-        &allocator) == RCL_RET_OK;
+        &executor, &support.context, 8U, &allocator) == RCL_RET_OK;
     }
     if (executor_ready &&
         rclc_executor_add_subscription(&executor, &subscription_masked, &command_masked_message,
@@ -1575,6 +1618,9 @@ void StartMicrorosTask(void *argument)
         rclc_executor_add_subscription(&executor, &bench_profile_subscription,
                                        &bench_profile_request_message, bench_profile_callback,
                                        ON_NEW_DATA) == RCL_RET_OK &&
+#else
+        rclc_executor_add_service(&executor, &parameter_service, &parameter_request,
+                                 &parameter_response, parameter_callback) == RCL_RET_OK &&
 #endif
         rclc_executor_add_timer(&executor, &timer) == RCL_RET_OK) {
       initialized = true;
@@ -1685,6 +1731,10 @@ void StartMicrorosTask(void *argument)
     if (subscription_masked_ready) fini_result = rcl_subscription_fini(&subscription_masked, &node);
     if (subscription_v2_ready) fini_result = rcl_subscription_fini(&subscription_v2, &node);
     if (motor_service_ready) fini_result = rcl_service_fini(&motor_service, &node);
+#if !MOTOR_BENCH_JOINT7_POSVEL
+    motor_bridge_cancel_parameters();
+    if (parameter_service_ready) fini_result = rcl_service_fini(&parameter_service, &node);
+#endif
     if (motor_control_publisher_ready) fini_result = rcl_publisher_fini(&motor_control_publisher, &node);
     if (subscription_ready) fini_result = rcl_subscription_fini(&subscription, &node);
     if (zero_set_subscription_ready) fini_result = rcl_subscription_fini(&zero_set_subscription, &node);
