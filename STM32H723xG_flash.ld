@@ -249,6 +249,14 @@ SECTIONS
     . = ALIGN(32);
   } >RAM_D1
 
+  /* CPU-only parameter pages, initialized in motor_bridge_init(). */
+  .motor_parameters (NOLOAD) :
+  {
+    . = ALIGN(32);
+    *(.motor_parameters)
+    . = ALIGN(32);
+  } >RAM_D1
+
   /* Opt-in bench trace: no DMA users. Explicitly initialized by motor_bridge
      before capture; keep the bounded buffer out of the nearly-full DTCM. */
   .motor_bench_trace (NOLOAD) :

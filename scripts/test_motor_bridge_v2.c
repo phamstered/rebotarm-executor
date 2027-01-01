@@ -563,8 +563,194 @@ static void test_mit_hold_feedforward(void)
     assert(state.command.effort[2] == 0 && state.snapshot.mode == MOTOR_MODE_DISABLE);
 }
 
+#if !MOTOR_BENCH_JOINT7_POSVEL
+static MotorParameterQuery parameter_fixture(void)
+{
+    fixture();
+    for (unsigned i=0; i<7; ++i) state.last_feedback_request_ms[i]=clock_ms;
+    return (MotorParameterQuery){UINT64_MAX, 42, state.control.control_epoch, 0, 0};
+}
+
+static void test_parameter_pages(void)
+{
+    const uint8_t expected[] = {4,5,6,7,8,9,11,12,13,14,20,21,22,23,24,25,26,27,28,31,32,33,34,36};
+    MotorParameterQuery q=parameter_fixture(), other=q;
+    MotorParameterPage row;
+    other.snapshot_id--;
+    /* Real startup DISABLED replies suffice without creating a control proof. */
+    assert(!disabled_proven(clock_ms));
+    assert(motor_bridge_read_parameters(&q,&row,clock_ms)==PARAMETERS_PENDING);
+    assert(motor_bridge_read_parameters(&other,&row,clock_ms)==PARAMETERS_BUSY);
+    assert(!state.have_disable && !tx_count);
+    for (unsigned i=0; i<7; ++i) {
+        for (unsigned j=0; j<sizeof(expected); ++j) {
+            uint8_t rid=expected[j];
+            assert(damiao_register_info(rid));
+            tx_count=rx_pos=rx_count=0;
+            refresh_feedback_times(clock_ms);
+            motor_bridge_control_step(clock_ms);
+            assert(tx_count==1 || tx_count==8); /* possible seven ordinary feedback polls */
+            BspFdcanFrame *frame=&sent[tx_count-1];
+            uint8_t command[8]={(uint8_t)(i+1),0,0x33,rid,0,0,0,0};
+            assert(frame->id==0x7ff && memcmp(frame->data,command,8)==0);
+            for (unsigned n=0; n+1<tx_count; ++n) {
+                uint8_t poll[8]; damiao_encode_feedback_request_cmd(motor_ids[n],poll);
+                assert(sent[n].id==0x7ff && !memcmp(sent[n].data,poll,8));
+            }
+            if (!i && !j) {
+                reg_reply(0,rid,false,77,clock_ms-1); /* pre-request */
+                reg_reply(0,rid,true,77,clock_ms);    /* write ACK */
+                reg_reply(0,rid+1,false,77,clock_ms);
+                reg_reply(1,rid,false,77,clock_ms);
+                reg_reply(0,rid,false,77,clock_ms); received[rx_count-1].id=0x12;
+                reg_reply(0,rid,false,77,clock_ms); received[rx_count-1].data[1]=1;
+                motor_bridge_service_events(clock_ms);
+                assert(state.parameters.waiting && state.parameters.slot==0);
+                assert(motor_bridge_read_parameters(&q,&row,clock_ms)==PARAMETERS_PENDING);
+            }
+            q.page=1;
+            assert(motor_bridge_read_parameters(&q,&row,clock_ms)==PARAMETERS_PENDING);
+            assert(row.results[0]==0 && row.raw_values[1]==0 && !row.duration_ms);
+            uint32_t word=(rid==7 || rid==25) ? 0xffffffffU : 100*i+j;
+            reg_reply(i,rid,false,word,clock_ms+1);
+            reg_reply(i,rid,false,23,clock_ms+1); /* duplicate */
+            motor_bridge_service_events(clock_ms+1);
+            assert(!state.parameters.waiting);
+            clock_ms+=4;
+        }
+    }
+    assert(motor_bridge_read_parameters(&other,&row,clock_ms)==PARAMETERS_BUSY);
+    for (q.page=1; q.page<=7; ++q.page) {
+        assert(motor_bridge_read_parameters(&q,&row,clock_ms)==PARAMETERS_READY);
+        assert(row.duration_ms==669 && !memcmp(row.register_ids,expected,sizeof(expected)));
+        for (unsigned j=0; j<sizeof(expected); ++j) {
+            uint8_t rid=expected[j];
+            assert(row.results[j]==(rid==25 ? PARAMETER_NONFINITE : PARAMETER_OK));
+            assert(row.raw_values[j]==((rid==7 || rid==25) ? 0xffffffffU : 100U*(q.page-1)+j));
+        }
+    }
+    assert(!state.have_command && !state.have_disable && !state.snapshot.fault_code);
+    assert(motor_bridge_read_parameters(&other,&row,clock_ms)==PARAMETERS_PENDING);
+    q.page=7;
+    assert(motor_bridge_read_parameters(&q,&row,clock_ms)==PARAMETERS_STALE && !row.results[0]);
+}
+
+static void test_parameter_deadlines(void)
+{
+    MotorParameterQuery q=parameter_fixture();
+    MotorParameterPage page;
+    memset(&parameter_rows, 0x55, sizeof(parameter_rows));
+    assert(motor_bridge_read_parameters(&q,&page,100)==PARAMETERS_PENDING);
+    q.page=1;
+    /* A missing register response must not block the ordinary physical polls.
+     * Even 168 unanswered reads finish within the overall deadline. */
+    unsigned reads=0;
+    for (uint32_t t=100; t<=4200 && state.parameters.status==PARAMETERS_PENDING; t+=4) {
+        clock_ms=t; tx_count=0;
+        refresh_feedback_times(t);
+        if (t%100==0) assert(motor_bridge_read_parameters(&q,&page,t)==PARAMETERS_PENDING);
+        motor_bridge_control_step(t);
+        for (unsigned i=0; i<tx_count; ++i) {
+            assert(sent[i].id==0x7ff && sent[i].data[2]!=DAMIAO_REG_WRITE_MARKER);
+            if (sent[i].data[2]==DAMIAO_REG_READ_MARKER) ++reads;
+        }
+    }
+    assert(reads==168 && state.parameters.status==PARAMETERS_READY);
+    for (q.page=1; q.page<=7; ++q.page) {
+        assert(motor_bridge_read_parameters(&q,&page,clock_ms)==PARAMETERS_READY);
+        assert(page.duration_ms==168*PARAMETER_REPLY_MS);
+        for (unsigned i=0; i<MOTOR_PARAMETER_COUNT; ++i)
+            assert(page.results[i]==PARAMETER_TIMEOUT && !page.raw_values[i]);
+    }
+    q.page=1;
+    clock_ms+=PARAMETER_CACHE_MS;
+    refresh_feedback_times(clock_ms);
+    assert(motor_bridge_read_parameters(&q,&page,clock_ms)==PARAMETERS_ABORTED);
+    assert(!page.duration_ms && !page.results[0]);
+    q=parameter_fixture();
+    assert(motor_bridge_read_parameters(&q,&page,100)==PARAMETERS_PENDING);
+    tx_free=0;
+    for (unsigned t=200; t<=6100; t+=100) {
+        refresh_feedback_times(t);
+        motor_bridge_control_step(t);
+        uint8_t status=motor_bridge_read_parameters(&q,&page,t);
+        assert(status==(t<6100 ? PARAMETERS_PENDING : PARAMETERS_ABORTED));
+    }
+    assert(!tx_count && !state.snapshot.fault_code);
+}
+
+static void test_parameter_guards(void)
+{
+    MotorParameterQuery q=parameter_fixture();
+    MotorParameterPage row;
+    q.page=8; assert(motor_bridge_read_parameters(&q,&row,100)==PARAMETERS_INVALID);
+    q.page=1; assert(motor_bridge_read_parameters(&q,&row,100)==PARAMETERS_STALE);
+    q.page=0; q.snapshot_id=0; assert(motor_bridge_read_parameters(&q,&row,100)==PARAMETERS_INVALID);
+    q.snapshot_id=10; q.boot_id++; assert(motor_bridge_read_parameters(&q,&row,100)==PARAMETERS_STALE);
+    q.boot_id--; q.command_sequence++; assert(motor_bridge_read_parameters(&q,&row,100)==PARAMETERS_STALE);
+    q.command_sequence--; q.control_epoch++; assert(motor_bridge_read_parameters(&q,&row,100)==PARAMETERS_STALE);
+    q.control_epoch--;
+    assert(motor_bridge_read_parameters(&q,&row,201)==PARAMETERS_NOT_DISABLED);
+    state.received_feedback_ms[6]=state.disable_ms;
+    assert(motor_bridge_read_parameters(&q,&row,100)==PARAMETERS_NOT_DISABLED);
+    for (unsigned gate=0; gate<10; ++gate) {
+        q=parameter_fixture();
+        assert(motor_bridge_read_parameters(&q,&row,100)==PARAMETERS_PENDING);
+        switch(gate) {
+            case 0: state.control.lease_id=2; break;
+            case 1: state.control.switching=true; break;
+            case 2: state.disable_tx_wait=true; break;
+            case 3: state.snapshot.mode=MOTOR_MODE_HOLD; break;
+            case 4: state.drive_fault_latched=true; break;
+            case 5: state.communication_loss_latched=true; break;
+            case 6: state.drive_status[2]=DAMIAO_STATUS_ENABLED; break;
+            case 7: state.initialized=false; break;
+            case 8: state.feedback_valid_mask &= ~1U; break;
+            default: assert(motor_bridge_request_zero_position(MOTOR_ZERO_OPERATION_GET,1)); break;
+        }
+        assert(motor_bridge_read_parameters(&q,&row,100)==PARAMETERS_ABORTED);
+        q.snapshot_id--;
+        assert(motor_bridge_read_parameters(&q,&row,100)==PARAMETERS_NOT_DISABLED && !tx_count);
+    }
+    q=parameter_fixture();
+    assert(motor_bridge_read_parameters(&q,&row,100)==PARAMETERS_PENDING);
+    tx_free=1; motor_bridge_control_step(100); assert(tx_count==0 && !state.parameters.waiting);
+    tx_free=8; motor_bridge_control_step(104); assert(tx_count==1 && state.parameters.waiting);
+    motor_bridge_control_step(124); assert(tx_count==1);
+    reg_reply(0,4,false,2,128);
+    fail_send=true; motor_bridge_control_step(128); fail_send=false;
+    assert(parameter_rows.results[0][0]==PARAMETER_TIMEOUT && !parameter_rows.words[0][0]);
+    assert(parameter_rows.results[0][1]==PARAMETER_TX_ERROR && !state.snapshot.fault_code);
+    MotorBridgeCommand stop=disable(10);
+    assert(motor_bridge_accept_command(&stop,129) && state.disable_pending);
+    assert(state.parameters.status==PARAMETERS_ABORTED);
+    assert(motor_bridge_read_parameters(&q,&row,129)==PARAMETERS_STALE);
+    q=parameter_fixture();
+    assert(motor_bridge_read_parameters(&q,&row,100)==PARAMETERS_PENDING);
+    motor_bridge_cancel_parameters();
+    assert(motor_bridge_read_parameters(&q,&row,100)==PARAMETERS_ABORTED);
+    q=parameter_fixture();
+    assert(motor_bridge_read_parameters(&q,&row,100)==PARAMETERS_PENDING);
+    refresh_feedback_times(1300);
+    assert(motor_bridge_read_parameters(&q,&row,1300)==PARAMETERS_ABORTED);
+    q=parameter_fixture();
+    state.disable_ms=UINT32_MAX-8;
+    refresh_feedback_times(UINT32_MAX-4);
+    assert(motor_bridge_read_parameters(&q,&row,UINT32_MAX-4)==PARAMETERS_PENDING);
+    parameter_step(UINT32_MAX-4);
+    reg_reply(0,4,false,42,1);
+    motor_bridge_service_events(1);
+    assert(parameter_rows.results[0][0]==PARAMETER_OK && parameter_rows.words[0][0]==42);
+}
+#endif
+
 int main(void)
 {
+#if !MOTOR_BENCH_JOINT7_POSVEL
+    test_parameter_pages();
+    test_parameter_guards();
+    test_parameter_deadlines();
+#endif
     test_mit_effort_limits();
     test_mit_hold_feedforward();
     test_masked_mit();

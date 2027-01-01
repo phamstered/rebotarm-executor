@@ -32,6 +32,8 @@
 
 权威接口（topic / 消息 / 模式 / 故障码）：[docs/ros2-interface.md](docs/ros2-interface.md) · [Pages](https://phamstered.github.io/rebotarm-executor/ros2-interface)。
 
+普通构建提供[七轴驱动参数只读快照](docs/ros2-interface.md#七轴驱动参数只读快照)。在七轴已失能时由上位机显式发起，固定每轴 24 项，逐项标记超时与非有限值。请重新生成包含 `ReadMotorParameters` 和至少两个服务槽的 `libmicroros.a`。单轴台架构建不开放此服务。
+
 ## 构建 / 烧录 / 监控
 
 需本机已安装 `arm-none-eabi-gcc`、CMake、Ninja；烧录另需 ST-Link 或 OpenOCD。

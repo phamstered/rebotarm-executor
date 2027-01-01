@@ -79,7 +79,29 @@ static const DamiaoLimits motor_limits[MOTOR_BRIDGE_JOINT_COUNT] = {{
     .t_min = -10.0f, .t_max = 10.0f
 }};
 
+#if !MOTOR_BENCH_JOINT7_POSVEL
 typedef struct {
+    MotorParameterQuery query;
+    uint32_t started, sent, polled, finished;
+    uint8_t status, axis, slot;
+    bool waiting, delivered;
+} MotorParameterScan;
+
+/* No DMA readers. Keep the 168 entries outside the control task's DTCM. */
+static struct {
+    uint8_t results[MOTOR_BRIDGE_JOINT_COUNT][MOTOR_PARAMETER_COUNT];
+    uint32_t words[MOTOR_BRIDGE_JOINT_COUNT][MOTOR_PARAMETER_COUNT];
+} parameter_rows
+#if defined(__arm__) || defined(__thumb__)
+    __attribute__((section(".motor_parameters"), aligned(32)))
+#endif
+    ;
+#endif
+
+typedef struct {
+#if !MOTOR_BENCH_JOINT7_POSVEL
+    MotorParameterScan parameters;
+#endif
     MotorBridgeCommand command;
     MotorCommandV2 command_v2;
     MotorControlV2 control;
@@ -429,6 +451,158 @@ static bool stationary_disabled(uint32_t mask, uint32_t now)
     return true;
 }
 
+#if !MOTOR_BENCH_JOINT7_POSVEL
+/* A single in-flight 0x33, serviced only in the spare portion of a disabled
+ * control beat. No retries, sleeps, queue flushing or synchronous CAN reads. */
+#define PARAMETER_REPLY_MS 24U
+#define PARAMETER_SCAN_MS 6000U
+#define PARAMETER_CLIENT_MS 1200U
+#define PARAMETER_CACHE_MS 8000U
+static const uint8_t parameter_rids[] = {
+    4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 20, 21, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 34, 36
+};
+_Static_assert(sizeof(parameter_rids) == MOTOR_PARAMETER_COUNT, "parameter RID count");
+
+static void cancel_parameters(void)
+{
+    if (state.parameters.status == PARAMETERS_PENDING || state.parameters.status == PARAMETERS_READY) {
+        state.parameters.status = PARAMETERS_ABORTED;
+        state.parameters.waiting = false;
+    }
+}
+
+void motor_bridge_cancel_parameters(void)
+{
+    taskENTER_CRITICAL();
+    cancel_parameters();
+    taskEXIT_CRITICAL();
+}
+
+static bool parameter_identity(const MotorParameterQuery *q)
+{
+    return q->boot_id == state.control.boot_id && q->control_epoch == state.control.control_epoch &&
+           q->command_sequence == state.snapshot.last_command_sequence;
+}
+
+static bool parameter_admissible(uint32_t now)
+{
+    /* Startup STOP also drains before real feedback. Never fabricate a V1
+     * disable proof, acquire ownership or relax disabled_proven() for motion. */
+    return state.initialized && state.snapshot.mode == MOTOR_MODE_DISABLE &&
+        !state.control.lease_id && !state.control.switching && !state.zero_snapshot.busy &&
+        !state.communication_loss_latched && !drive_fault_code() && !any_motor_enabled() &&
+        stationary_disabled(0U, now);
+}
+
+static void parameter_check(uint32_t now)
+{
+    MotorParameterScan *s = &state.parameters;
+    if (s->status != PARAMETERS_PENDING && s->status != PARAMETERS_READY) return;
+    if (!parameter_identity(&s->query) || !parameter_admissible(now) ||
+        (s->status == PARAMETERS_PENDING &&
+         (now - s->started >= PARAMETER_SCAN_MS || now - s->polled >= PARAMETER_CLIENT_MS)) ||
+        (s->status == PARAMETERS_READY && now - s->finished >= PARAMETER_CACHE_MS))
+        cancel_parameters();
+}
+
+static uint8_t parameter_page_locked(const MotorParameterQuery *q, MotorParameterPage *out,
+                                     uint32_t now)
+{
+    MotorParameterScan *s = &state.parameters;
+    if (!q->snapshot_id || !q->boot_id || q->page > MOTOR_BRIDGE_JOINT_COUNT)
+        return PARAMETERS_INVALID;
+    if (!parameter_identity(q)) return PARAMETERS_STALE;
+    parameter_check(now);
+    if (s->query.snapshot_id != q->snapshot_id) {
+        if (q->page) return PARAMETERS_STALE;
+        if (s->status == PARAMETERS_PENDING ||
+            (s->status == PARAMETERS_READY && !s->delivered && now - s->polled < PARAMETER_CLIENT_MS))
+            return PARAMETERS_BUSY;
+        if (!parameter_admissible(now)) return PARAMETERS_NOT_DISABLED;
+        /* Every slot is overwritten once before any row becomes accessible. */
+        s->query = *q;
+        s->status = PARAMETERS_PENDING;
+        s->started = s->polled = now;
+        s->axis = s->slot = 0U;
+        s->waiting = s->delivered = false;
+    }
+    if (s->status == PARAMETERS_ABORTED) return PARAMETERS_ABORTED;
+    s->polled = now;
+    if (s->status == PARAMETERS_READY && q->page) {
+        uint8_t axis = q->page - 1U;
+        out->duration_ms = s->finished - s->started;
+        memcpy(out->register_ids, parameter_rids, sizeof(parameter_rids));
+        memcpy(out->results, parameter_rows.results[axis], sizeof(out->results));
+        memcpy(out->raw_values, parameter_rows.words[axis], sizeof(out->raw_values));
+        if (q->page == MOTOR_BRIDGE_JOINT_COUNT) s->delivered = true;
+    }
+    return s->status;
+}
+
+uint8_t motor_bridge_read_parameters(const MotorParameterQuery *query, MotorParameterPage *page,
+                                     uint32_t now)
+{
+    memset(page, 0, sizeof(*page));
+    taskENTER_CRITICAL();
+    uint8_t result = parameter_page_locked(query, page, now);
+    taskEXIT_CRITICAL();
+    return result;
+}
+
+static void parameter_result(uint8_t result, uint32_t word, uint32_t now)
+{
+    MotorParameterScan *s = &state.parameters;
+    parameter_rows.results[s->axis][s->slot] = result;
+    parameter_rows.words[s->axis][s->slot] = word;
+    s->waiting = false;
+    if (++s->slot == MOTOR_PARAMETER_COUNT) {
+        s->slot = 0U;
+        if (++s->axis == MOTOR_BRIDGE_JOINT_COUNT) {
+            s->finished = now;
+            s->status = PARAMETERS_READY;
+        }
+    }
+}
+
+static void parameter_reply(uint8_t axis, uint8_t rid, uint32_t word, uint32_t received, uint32_t now)
+{
+    MotorParameterScan *s = &state.parameters;
+    if (!s->waiting || s->axis != axis || rid != parameter_rids[s->slot] ||
+        received - s->sent >= PARAMETER_REPLY_MS) return;
+    if (now - s->started >= PARAMETER_SCAN_MS || now - s->polled >= PARAMETER_CLIENT_MS) {
+        cancel_parameters();
+        return;
+    }
+    const DamiaoRegisterInfo *info = damiao_register_info(rid);
+    bool nonfinite = info && info->data_type == DAMIAO_DATA_FLOAT &&
+                     (word & 0x7f800000U) == 0x7f800000U;
+    parameter_result(nonfinite ? PARAMETER_NONFINITE : PARAMETER_OK, word, now);
+}
+
+static void parameter_step(uint32_t now)
+{
+    MotorParameterScan *s = &state.parameters;
+    parameter_check(now);
+    if (s->status != PARAMETERS_PENDING) return;
+    if (s->waiting) {
+        if (now - s->sent < PARAMETER_REPLY_MS) return;
+        parameter_result(PARAMETER_TIMEOUT, 0U, now);
+        if (s->status != PARAMETERS_PENDING) return;
+    }
+    if (fdcan1_tx_free() < 2U) return; /* leave space for STOP */
+    uint8_t data[DAMIAO_DLC];
+    damiao_encode_register_read_cmd(motor_ids[s->axis], parameter_rids[s->slot], data);
+    if (send_frame(damiao_get_register_can_id(), data)) {
+        s->sent = now;
+        s->waiting = true;
+    } else {
+        parameter_result(PARAMETER_TX_ERROR, 0U, now);
+    }
+}
+#else
+static void cancel_parameters(void) {}
+#endif
+
 #if MOTOR_BENCH_JOINT7_POSVEL
 static MotorBenchProfileEnvironment bench_profile_environment(uint32_t now)
 {
@@ -504,6 +678,7 @@ static bool runtime_register_send(uint8_t axis, uint8_t rid, bool write, uint32_
 
 static void request_disable(void)
 {
+    cancel_parameters();
     reset_track();
     state.seed_lease = 0U;
     state.seed_waiting = state.seed_complete = false;
@@ -797,6 +972,9 @@ static void process_zero_request(void)
 void motor_bridge_init(void)
 {
     memset(&state, 0, sizeof(state));
+#if !MOTOR_BENCH_JOINT7_POSVEL
+    memset(&parameter_rows, 0, sizeof(parameter_rows));
+#endif
 #if MOTOR_BENCH_JOINT7_POSVEL
     /* NOLOAD storage contains arbitrary bytes after reset. No reader uses it
      * until this initialization and meta version become visible. */
@@ -915,6 +1093,7 @@ static bool accept_mit_command(const MotorBridgeCommand *command, uint32_t mask,
         taskEXIT_CRITICAL(); return false;
     }
     reset_expired_track(now_ms);
+    cancel_parameters();
     state.command = *command;
     if (disable) {
 #if MOTOR_BENCH_JOINT7_POSVEL
@@ -980,6 +1159,7 @@ bool motor_bridge_accept_command_v2(const MotorCommandV2 *command, uint32_t now_
                                         state.snapshot.last_command_sequence, now_ms);
     else { state.control.rejected_sequence = command->sequence; state.control.reject_code = error; }
     if (!error) {
+        cancel_parameters();
 #if MOTOR_BENCH_JOINT7_POSVEL
         if (command->active_joint_mask == 0x40U) {
             motor_bench_trace_meta.armed = 1U;
@@ -1039,6 +1219,7 @@ MotorControlResponse motor_bridge_control_request(const MotorControlRequest *req
         (disabled_proven(now_ms) && (request->action != 1U || request->control_mode != 2U ||
             stationary_disabled(request->active_joint_mask, now_ms))),
         fault, state.snapshot.last_command_sequence, now_ms);
+    if (response.accepted && !replay) cancel_parameters();
     if (response.accepted && request->action == MV2_RECOVER && !replay) {
         state.recovery_sent_mask = 0;
         state.recovery_tx_drained = state.recovery_stable = false;
@@ -1197,6 +1378,9 @@ static uint32_t consume_feedback(uint32_t now_ms)
                 uint32_t value;
                 memcpy(&value, data + 4, sizeof(value));
                 bool write_ack = marker == DAMIAO_REG_WRITE_MARKER;
+#if !MOTOR_BENCH_JOINT7_POSVEL
+                if (!write_ack) parameter_reply((uint8_t)i, data[3], value, received_ms, now_ms);
+#endif
                 motor_v2_register_reply(&state.control, (uint8_t)i, data[3], write_ack,
                                         value, received_ms, now_ms);
                 precise_seed_reply((uint8_t)i, data[3], write_ack, value, received_ms, now_ms);
@@ -1231,6 +1415,7 @@ static uint32_t consume_feedback(uint32_t now_ms)
         if (finite) state.feedback_valid_mask |= (1UL << i);
         else state.feedback_valid_mask &= ~(1UL << i);
         record_drive_status(i, feedback.status_code);
+        if (feedback.status_code != DAMIAO_STATUS_DISABLED || !finite) cancel_parameters();
         if (!finite) {
             state.snapshot.fault_code = MOTOR_FAULT_FEEDBACK_TIMEOUT;
             set_mode(MOTOR_MODE_DISABLE);
@@ -1463,6 +1648,9 @@ static void control_step_locked(uint32_t now_ms)
         for (uint32_t i = 0U; i < MOTOR_BRIDGE_JOINT_COUNT; i++) {
             state.enable_pending[i] = false;
         }
+#if !MOTOR_BENCH_JOINT7_POSVEL
+        parameter_step(now_ms);
+#endif
         return;
     }
 
@@ -1798,6 +1986,7 @@ bool motor_bridge_request_zero_position(uint8_t operation, uint32_t joint_mask)
         taskEXIT_CRITICAL();
         return false;
     }
+    cancel_parameters();
     state.zero_pending_operation = operation;
     state.zero_pending_mask = joint_mask;
     state.zero_snapshot.result_code = MOTOR_ZERO_RESULT_NONE;

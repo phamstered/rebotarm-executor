@@ -5,6 +5,9 @@
 #include <stdint.h>
 #include "motor_control_v2.h"
 #include "motor_bench.h"
+#if !MOTOR_BENCH_JOINT7_POSVEL
+#include "motor_parameters.h"
+#endif
 
 #if MOTOR_BENCH_JOINT7_POSVEL
 #include "motor_bench_trace.h"

@@ -12,6 +12,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/JointCommandV2.msg"
   "msg/MotorControlStatus.msg"
   "srv/MotorControl.srv"
+  "srv/ReadMotorParameters.srv"
   "msg/HardwareStatus.msg"
   "msg/CompactJointState.msg"
   DEPENDENCIES std_msgs builtin_interfaces

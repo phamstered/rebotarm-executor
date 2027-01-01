@@ -2,7 +2,7 @@
 
 本文档是固件 ROS 2 接口的规范性说明，描述当前实现而非规划功能。节点名为
 `/stm32h723_motor_bridge`，通过 USB CDC 连接 micro-ROS Agent。话题使用
-best-effort QoS，`/stm32/motor_control` 使用默认可靠服务 QoS。关节顺序固定如下：
+best-effort QoS，`/stm32/motor_control` 和普通构建的 `/stm32/read_motor_parameters` 使用默认可靠服务 QoS。关节顺序固定如下：
 
 | 索引/掩码 | 名称 | ESC ID | 反馈 ID |
 |---|---|---|---|
@@ -352,6 +352,20 @@ ROS 自检故障可用高位（例如 `0x8000 | local_code`）并在 `message` �
 
 不要求新增辨识专用 msg；字段稳定性要求见下文「修改与兼容性要求」。
 
+## 七轴驱动参数只读快照
+
+普通构建（含七轴 POS_VEL）提供 `/stm32/read_motor_parameters`。单轴 joint7 台架沿用其独立诊断。采集不改变模式、使能、控制租约、故障、零点或 Flash。仅在已可靠支撑、七轴失能时读取。若仍在轨迹保持，先按现场流程完成安全停机。上位机读取操作不会自动停机。
+
+`ReadMotorParameters.srv` 请求只有非零 `snapshot_id`、当前 `boot_id`、`control_epoch`、`command_sequence`（状态中的 `last_command_sequence`）和 `page`。页 0 启动一次扫描，同一标识重复请求不会重启。以相同身份轮询页 1，收到 `READY` 后取完页 1 至 7，每页对应一个关节。响应回显全部身份字段与页号，`duration_ms` 为本轮扫描耗时。只读取同一轮的已完成关节页。状态码依次为 `PENDING=1`、`READY=2`、`BUSY=3`、`NOT_DISABLED=4`、`STALE=5`、`INVALID=6` 和 `ABORTED=7`。
+
+- 接收请求和采集过程中都要求初始化成功、DISABLE 模式、无使能、租约、模式事务、故障或零点维护。最后一次 STOP 已排空，七轴均须提供更新且不超过 100 ms 的真实 DISABLED 反馈。启动停机也可满足读条件，原有运动路径的 `disabled_verified` 要求不变。
+- 电机任务先处理安全动作和正常反馈轮询。FDCAN1 发送队列至少还有两个空位时，每 4 ms 最多排入一个标准帧 `0x7FF`，数据为 `ID_L ID_H 33 RID 00 00 00 00`。全局只等待一项。仅匹配 DLC 8、对应的 `0x11…0x17`、电机 ID、`0x33`、RID 与发送后 24 ms 内接收的回包。不重试，不接受写应答。寄存器帧不会刷新物理失能证明。
+- 新控制指令、停机、零点操作、身份失效、无法维持失能或 micro-ROS 会话重建都会作废快照。采集期间超过 1.2 秒未轮询或总计达到 6 秒会中止。完成结果最多保留 8 秒，已取完或客户端不再轮询后可被新快照替换。
+
+每页的 `register_ids[24]` 顺序固定为 `4,5,6,7,8,9,11,12,13,14,20,21,22,23,24,25,26,27,28,31,32,33,34,36`。覆盖加减速、限幅、通信标识、版本、惯量、减速比、环路增益和滤波。`raw_values` 保存小端 CAN 原始字，7、8、9、13、14、36 是 uint32，其余按 IEEE-754 float32 位模式解释。ACC、DEC 及 Deta 保留驱动器给出的数值，不推定单位或固件支持程度。
+
+`results` 逐项标记 `OK=1`、`TIMEOUT=2`、`TX_ERROR=3`、`NONFINITE=4`。只有 OK 可参与数值比较。超时和发送失败的字置零，非有限值保留原始位。正常读取的零值有效。单项失败会继续采集其余寄存器。
+
 ## 零点维护接口
 
 GET/SET 的 `UInt32.data` 是关节位掩码；`0` 无效，`127` 表示全部关节。GET
@@ -480,11 +494,12 @@ New endpoints (fixed-size arrays use the existing joint order):
 | `/stm32/joint_commands_v2` | `microros_stm32h723_bridge/msg/JointCommandV2` | best effort, keep last, host-paced within the lease watchdog |
 | `/stm32/motor_control_status` | `microros_stm32h723_bridge/msg/MotorControlStatus` | best effort, approximately 20 Hz (at least 50 ms between publications) |
 | `/stm32/motor_control` | `microros_stm32h723_bridge/srv/MotorControl` | reliable service, nonblocking admission |
+| `/stm32/read_motor_parameters` | `microros_stm32h723_bridge/srv/ReadMotorParameters` | reliable service, explicit read only, excluded on joint7 bench |
 
 The versioned message/service definitions live in `interfaces/`. Before building
 `libmicroros.a`, run `python3 scripts/prepare_microros_interfaces.py`; this overlays
 the definitions into the initialized micro-ROS submodule and ensures at least
-11 publishers and 6 subscriptions without reducing larger local pools. Regenerate the static
+11 publishers, 6 subscriptions and 2 services without reducing larger local pools. Regenerate the static
 library with the existing Docker command after an interface or pool change. Do not reuse
 an older generated library. CI keys its cache on these versioned inputs.
 
@@ -635,10 +650,10 @@ MIT integer encoding ranges are not used as POS_VEL capability claims. This
 release implements the complete switching, admission and CAN path, exercised by
 host simulation with a qualified mask; it does not claim hardware qualification.
 
-The micro-ROS library is configured for 11 publishers / 6 subscriptions / 1 service / 1 client.
-The production application uses 6 / 5 / 1 / 0, with seven executor handles. The
-opt-in joint7 bench build adds five publishers and one profile-request subscription
-(11 / 6 / 1 / 0), with one additional executor handle. Static messages avoid
+The micro-ROS library is configured for 11 publishers / 6 subscriptions / 2 services / 1 client.
+The production application uses 6 / 5 / 2 / 0. The opt-in joint7 bench build
+has five extra publishers, one profile-request subscription and only the
+motor-control service (11 / 6 / 1 / 0). Both use eight executor handles. Static messages avoid
 per-frame allocations. Debug/Release cross-compilation and host tests do not prove
 250 Hz timing, RTOS stack high-water marks, XRCE delivery or motor behavior on a
 board; those remain bench checks before enabling POS support.
